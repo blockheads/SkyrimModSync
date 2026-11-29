@@ -20,6 +20,8 @@ use std::{
 };
 
 const DOWNLOADS: usize = 3;
+/// Archives the host unpacks at once for its own pack.
+const OWN_ARCHIVES: usize = 6;
 
 /// What a player pastes, as a source: a bare gist id or gist link becomes `gist:ID`.
 pub fn source(input: &str) -> String {
@@ -253,12 +255,36 @@ pub fn sync(
                 ));
             }
         }
-        for (path, members) in by_archive {
-            let wanted: BTreeSet<String> = members.keys().cloned().collect();
-            archive::extract(path, &wanted, |name, r| {
-                store.put(r, members[&files::fold(name)])
-            })?;
-        }
+        // A few archives at a time (each may hold a 256 MB RAR member in memory).
+        let jobs: Vec<(&Path, BTreeMap<String, &str>)> = by_archive.into_iter().collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let results: Vec<Result<()>> = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..OWN_ARCHIVES)
+                .map(|_| {
+                    s.spawn(|| -> Result<()> {
+                        loop {
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((path, members)) = jobs.get(i) else {
+                                return Ok(());
+                            };
+                            let wanted: BTreeSet<String> = members.keys().cloned().collect();
+                            archive::extract(path, &wanted, |name, r| {
+                                store.put(r, members[&files::fold(name)])
+                            })?;
+                        }
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join().unwrap_or_else(|_| {
+                        Err(Error::new("crashed", "An unpacking thread failed."))
+                    })
+                })
+                .collect()
+        });
+        results.into_iter().collect::<Result<Vec<()>>>()?;
         store.set_pack(pack)?;
         return Ok(
             json!({"state": "synced", "pack": pack.name, "files_local": plan.missing.len()}),

@@ -160,6 +160,7 @@ pub fn index(downloads: &Path, work: &Path, threads: usize) -> Result<Vec<Indexe
         .map_err(|e| Error::new("crashed", e.to_string()))?;
     pool.install(|| {
         todo.par_iter()
+            .with_max_len(1)
             .map(|(name, path, size)| {
                 let i = index_one(path, name)?;
                 files::write_json(&dir.join(format!("{name}.json")), &i)?;

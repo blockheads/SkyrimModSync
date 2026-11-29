@@ -76,6 +76,20 @@ Nexus can't, until Ctrl-C. The code stays the same when you change the list and 
 
 Without Nexus Premium, `sms host` lists the archives to save by hand into `downloads/` next to the list.
 
+A setup Vortex already installed (a Nexus collection, say) converts without a list: each file in the game
+folder is matched by content to a member of the archives Vortex downloaded.
+
+```sh
+sms host vortex --game "<Skyrim folder>" --downloads "<Vortex downloads>/skyrimse" \
+  --collection collection.json --ini-before "<INIs from before the mods>" \
+  --host-files my-files.txt --output pack.json
+sms host --published        # share it as `sms host` does
+```
+
+It prints what it matched, what it skipped (by folder) and the files to review: deployed files that differ
+from every archive member (the pack names the archive's version) and archives it couldn't read or that have
+no Nexus ids. Files you list in `--host-files` (paths or `*` patterns) are sent by you.
+
 To get friends' reports, name them in the list (`Documents/` is the game's Documents/My Games/Skyrim
 Special Edition, `Game/` the Skyrim folder; `*` in the file name):
 

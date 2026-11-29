@@ -78,6 +78,30 @@ published.json = pack + local files + archive members (the host serves either,
 extracting a member on first request); --output writes pack.json
 ```
 
+Converting a Vortex install (`vortex.rs`, 2026-11-29): `sms host vortex --game --downloads [--collection …]
+[--ini-before] [--host-files] [--output]` writes published.json; `sms host --published` serves it. Vortex ran
+the installers, rules and load order; sms replays none of it, it only finds each finished file's bytes:
+
+```
+archives: every member BLAKE3'd once (streamed; solid 7z one pass; biggest first, --threads at a time)
+  work/archives/<name>.json, valid while the archive's size and mtime are; + archive BLAKE3 and MD5
+ids: collection.json source.md5 → nexus{mod, file} (direct → url); an archive without ids → its files
+  from the host (members served from it), listed
+game folder walked once, hashed once (work/hashes.json):
+  Vortex markers / manifests, rules::ignored, rules::stays, executables → skipped (reason → folder → count)
+  rules::protected → base (the existing rules; also when a mod deployed over it: listed)
+  --host-files path or pattern (* ?) → host
+  else by hash: candidates = members with these bytes; pick: has ids > the Vortex mod's own archive
+    (the one holding most of that mod folder's files, its name breaking ties) > member at the same path
+    > smaller archive
+  no member: in Vortex's manifests → review (the archive's version shipped when the mod's own archive
+    has exactly one member at that path; else not shipped); not in them → skipped
+plugins = Plugins.txt lines, loadorder = loadorder.txt; ini = keys that differ from --ini-before minus the
+  player's (SkyrimPrefs Display/Controls/Launcher, Audio, Bethesda.net, CreationsMenu, store flags)
+Runtime Swapper: its manifest's SHA-256s say whether the game is swapped (a session on): refused
+  (--allow-swapped). Its root files are ordinary archive members (no SkyrimSE*.exe among them)
+```
+
 ## 3. Transfer (`peer.rs`)
 
 ```

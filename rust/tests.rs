@@ -1715,6 +1715,159 @@ fn a_converted_pack_syncs_from_the_hosts_archives_and_loads_the_vortex_files() {
     assert!(ini.contains("uGridsToLoad=7"));
 }
 
+/// The end-to-end check on a real converted install (run by hand: `cargo test --release -- --ignored
+/// real_vortex`). SMS_E2E_PUBLISHED: published.json; SMS_E2E_DIR: a folder with game/ (a copy of the
+/// base game only), local/, docs/; SMS_E2E_VORTEX: the Vortex-deployed game; SMS_E2E_HASHES: the
+/// converter's hashes.json. Host files are copied into the store (never linked to the host's files),
+/// archive members come from the host's downloads, nothing from the network. Writes e2e.json.
+#[test]
+#[ignore]
+fn real_vortex_pack_enables_into_a_clean_copy() {
+    use rayon::prelude::*;
+    use std::time::Instant;
+    let env = |k: &str| PathBuf::from(std::env::var(k).unwrap_or_else(|_| panic!("{k}")));
+    let dir = env("SMS_E2E_DIR");
+    let vortex = env("SMS_E2E_VORTEX");
+    let mut published: peer::Published =
+        crate::files::read_json(&env("SMS_E2E_PUBLISHED")).unwrap();
+    let game = Game {
+        root: dir.join("game"),
+        local: dir.join("local"),
+        documents: dir.join("docs"),
+    };
+    let store = Store::open(&dir.join("store")).unwrap();
+    let mut times = serde_json::Map::new();
+    let t = Instant::now();
+    let local = std::mem::take(&mut published.local);
+    let wanted: std::collections::HashSet<&str> = published
+        .pack
+        .files
+        .iter()
+        .filter(|e| e.from != From::Base)
+        .map(|e| e.hash.as_str())
+        .collect();
+    for (hash, path) in &local {
+        if wanted.contains(hash.as_str()) && !store.object(hash).is_file() {
+            store.put(&mut fs::File::open(path).unwrap(), hash).unwrap();
+        }
+    }
+    times.insert("copy_host_files".into(), t.elapsed().as_secs_f64().into());
+    let t = Instant::now();
+    let net = Net::new(None).unwrap();
+    let synced = sync::sync(&published.pack, &game, &store, &net, None, Some(&published)).unwrap();
+    times.insert("sync".into(), t.elapsed().as_secs_f64().into());
+    let t = Instant::now();
+    let mut cache = store.hashes();
+    let plan = deploy::plan(&published.pack, &game, &mut cache, |e| {
+        store.has(&e.hash, e.size).then(|| store.object(&e.hash))
+    })
+    .unwrap();
+    times.insert("plan".into(), t.elapsed().as_secs_f64().into());
+    let t = Instant::now();
+    let loaded = deploy::load(&game, &plan, &published.pack.name).unwrap();
+    deploy::remember(&game, &plan, &mut cache).unwrap();
+    times.insert("load".into(), t.elapsed().as_secs_f64().into());
+    let journal = fs::metadata(game.root.join(".skyrim-mod-sync/journal.json"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+
+    // Every pack path present with the pack's bytes; against the Vortex folder's bytes.
+    let t = Instant::now();
+    let real: BTreeMap<String, PathBuf> = crate::files::walk(&game.root)
+        .unwrap()
+        .into_iter()
+        .map(|(rel, p)| (rel.to_lowercase(), p))
+        .collect();
+    let checks: Vec<(String, Option<String>, String)> = published
+        .pack
+        .files
+        .par_iter()
+        .map(|e| {
+            let got = real
+                .get(&e.path.to_lowercase())
+                .map(|p| crate::hash::file(p).unwrap().1);
+            (e.path.clone(), got, e.hash.clone())
+        })
+        .collect();
+    let missing: Vec<&String> = checks
+        .iter()
+        .filter(|c| c.1.is_none())
+        .map(|c| &c.0)
+        .collect();
+    let wrong: Vec<&String> = checks
+        .iter()
+        .filter(|c| c.1.as_ref().is_some_and(|h| *h != c.2))
+        .map(|c| &c.0)
+        .collect();
+    let mut deployed = crate::hash::Cache::open(&env("SMS_E2E_HASHES"));
+    let vortex_files = crate::files::walk(&vortex).unwrap();
+    let by_fold: BTreeMap<String, (&String, &PathBuf)> = vortex_files
+        .iter()
+        .map(|(rel, p)| (rel.to_lowercase(), (rel, p)))
+        .collect();
+    let mut differs_from_vortex = vec![];
+    let mut not_in_vortex = vec![];
+    let in_both: Vec<(&String, &PathBuf, &String)> = checks
+        .iter()
+        .filter_map(|(path, _, hash)| match by_fold.get(&path.to_lowercase()) {
+            Some((_, p)) => Some((path, *p, hash)),
+            None => {
+                not_in_vortex.push(path.clone());
+                None
+            }
+        })
+        .collect();
+    let sums = deployed
+        .many(&in_both.iter().map(|x| x.1.clone()).collect::<Vec<_>>())
+        .unwrap();
+    for ((path, _, hash), (_, h)) in in_both.iter().zip(sums) {
+        if **hash != h {
+            differs_from_vortex.push((*path).clone());
+        }
+    }
+    let pack_paths: std::collections::HashSet<String> = published
+        .pack
+        .files
+        .iter()
+        .map(|e| e.path.to_lowercase())
+        .collect();
+    let mut lacks: BTreeMap<String, usize> = BTreeMap::new();
+    let mut lacks_all = vec![];
+    for (fold, (rel, _)) in &by_fold {
+        if !pack_paths.contains(fold) {
+            let parts: Vec<&str> = rel.split('/').collect();
+            let folder = if parts.len() == 1 {
+                "(game folder)".to_owned()
+            } else {
+                parts[..(parts.len() - 1).min(2)].join("/")
+            };
+            *lacks.entry(folder).or_default() += 1;
+            lacks_all.push((*rel).clone());
+        }
+    }
+    times.insert("compare".into(), t.elapsed().as_secs_f64().into());
+    let out = serde_json::json!({
+        "pack_files": published.pack.files.len(),
+        "synced": synced,
+        "loaded": loaded,
+        "journal_bytes": journal,
+        "ops": plan.ops.len(),
+        "seconds": times,
+        "missing_in_copy": missing,
+        "wrong_bytes_in_copy": wrong,
+        "differs_from_vortex": differs_from_vortex,
+        "pack_paths_not_in_vortex": not_in_vortex,
+        "vortex_files_the_pack_lacks": lacks,
+        "vortex_files_the_pack_lacks_all": lacks_all,
+    });
+    fs::write(
+        dir.join("e2e.json"),
+        serde_json::to_vec_pretty(&out).unwrap(),
+    )
+    .unwrap();
+    assert!(missing.is_empty() && wrong.is_empty(), "see e2e.json");
+}
+
 #[test]
 fn host_file_patterns() {
     use crate::vortex::matches;
