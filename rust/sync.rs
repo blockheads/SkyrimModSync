@@ -147,6 +147,10 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
     let mut game_files = vec![];
     let mut archives = BTreeSet::new();
     let mut download_bytes = 0;
+    // By hash and by name: a 175,000-file pack names thousands of archives and mods.
+    let known: std::collections::HashMap<&str, &Archive> =
+        pack.archives.iter().map(|a| (a.hash.as_str(), a)).collect();
+    let mut row: std::collections::HashMap<String, usize> = Default::default();
     for e in &plan.missing {
         let from = match &e.from {
             From::Base => {
@@ -166,7 +170,7 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
                 download_bytes += e.size;
                 "host"
             }
-            From::Archive { archive, .. } => match pack.archive(archive) {
+            From::Archive { archive, .. } => match known.get(archive.as_str()) {
                 Some(a) => {
                     if archives.insert(a.hash.clone()) && !store.downloads().join(&a.hash).is_file()
                     {
@@ -181,17 +185,20 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
             },
         };
         let name = e.r#mod.clone().unwrap_or_else(|| "(other)".into());
-        match mods.iter_mut().find(|m| m.name == name) {
-            Some(m) => {
-                m.files += 1;
-                m.bytes += e.size;
+        match row.get(&name) {
+            Some(&i) => {
+                mods[i].files += 1;
+                mods[i].bytes += e.size;
             }
-            None => mods.push(ModChange {
-                name,
-                files: 1,
-                bytes: e.size,
-                from,
-            }),
+            None => {
+                row.insert(name.clone(), mods.len());
+                mods.push(ModChange {
+                    name,
+                    files: 1,
+                    bytes: e.size,
+                    from,
+                })
+            }
         }
     }
     let set_aside = plan
@@ -228,14 +235,29 @@ pub fn sync(
     })?;
     differs(&plan)?;
     if let Some(own) = own {
+        // The host's own files linked in; archive members taken out one pass per archive (a solid
+        // archive read once, not once per member).
+        let mut by_archive: BTreeMap<&Path, BTreeMap<String, &str>> = BTreeMap::new();
         for e in &plan.missing {
-            let path = own.file(&e.hash)?.ok_or_else(|| {
-                Error::new(
+            if let Some(path) = own.local.get(&e.hash) {
+                store.take(path, &e.hash)?;
+            } else if let Some((archive, member)) = own.members.get(&e.hash) {
+                by_archive
+                    .entry(archive)
+                    .or_default()
+                    .insert(files::fold(member), &e.hash);
+            } else {
+                return Err(Error::new(
                     "not_published",
                     format!("{} is not in your published files: publish again.", e.path),
-                )
+                ));
+            }
+        }
+        for (path, members) in by_archive {
+            let wanted: BTreeSet<String> = members.keys().cloned().collect();
+            archive::extract(path, &wanted, |name, r| {
+                store.put(r, members[&files::fold(name)])
             })?;
-            store.take(&path, &e.hash)?;
         }
         store.set_pack(pack)?;
         return Ok(

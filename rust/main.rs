@@ -14,7 +14,7 @@ use skyrim_mod_sync::{
     reports::{self, Offer},
     size, steam,
     store::Store,
-    sync, update, Error, Result,
+    sync, update, vortex, Error, Result,
 };
 use std::{
     io::{self, IsTerminal},
@@ -111,6 +111,9 @@ enum Command {
         /// Don't upload the pack to a gist.
         #[arg(long)]
         no_upload: bool,
+        /// Share the pack published already (`sms host vortex`) instead of a mod list.
+        #[arg(long, conflicts_with = "list")]
+        published: bool,
         /// Listen on this address without relays (local tests).
         #[arg(long, hide = true)]
         bind: Option<SocketAddr>,
@@ -129,6 +132,49 @@ enum HostCommand {
         /// The mod list (default: modlist.json in this folder).
         #[arg(long)]
         list: Option<PathBuf>,
+    },
+    /// Convert a game folder Vortex deployed into a pack: each file matched by content to a member of
+    /// a downloaded archive. Writes published.json (`sms host --published` serves it) and the review.
+    Vortex {
+        /// The game folder Vortex deployed into (with SkyrimSE.exe).
+        #[arg(long)]
+        game: PathBuf,
+        /// Vortex's downloads folder for the game (the archives).
+        #[arg(long)]
+        downloads: PathBuf,
+        /// Vortex's staging folder (one folder per mod).
+        #[arg(long)]
+        mods: Option<PathBuf>,
+        /// AppData/Local/Skyrim Special Edition (Plugins.txt, loadorder.txt); found from the game if left out.
+        #[arg(long)]
+        local: Option<PathBuf>,
+        /// Documents/My Games/Skyrim Special Edition (the INIs now); found from the game if left out.
+        #[arg(long)]
+        documents: Option<PathBuf>,
+        /// A folder with the INIs from before the mods: the keys that differ are shared.
+        #[arg(long)]
+        ini_before: Option<PathBuf>,
+        /// A Nexus collection's collection.json (archive MD5 → Nexus mod and file); repeatable.
+        #[arg(long = "collection")]
+        collections: Vec<PathBuf>,
+        /// A file of paths or patterns (`*`, `?`), one per line, of files you send yourself.
+        #[arg(long)]
+        host_files: Option<PathBuf>,
+        /// The pack's name (default: the first collection's).
+        #[arg(long)]
+        name: Option<String>,
+        /// Also write the pack to this file.
+        #[arg(long)]
+        output: Option<PathBuf>,
+        /// Where the archive index and hash cache go (default: the host's cache folder).
+        #[arg(long)]
+        work: Option<PathBuf>,
+        /// Archives read at once.
+        #[arg(long, default_value_t = 8)]
+        threads: usize,
+        /// Go on although Skyrim Runtime Swapper has the game swapped.
+        #[arg(long)]
+        allow_swapped: bool,
     },
     /// Take a mod out of the list, with its plugins: its name, Nexus link or local path.
     Remove {
@@ -758,16 +804,26 @@ fn host(
     list: Option<PathBuf>,
     output: Option<PathBuf>,
     no_upload: bool,
+    keep_published: bool,
     bind: Option<SocketAddr>,
     json_mode: bool,
 ) -> Result<Value> {
     let interactive = !json_mode;
+    let h = Host::open()?;
     let list = match list {
         Some(l) => l,
+        None if keep_published => PathBuf::from("modlist.json"),
         None => default_list()?,
     };
     // Checked before the game is touched: a wrong name must not take the pack out.
-    if !list.is_file() {
+    if keep_published {
+        if h.published()?.is_none() {
+            return Err(Error::new(
+                "not_published",
+                "Nothing published yet: `sms host vortex ...` first.",
+            ));
+        }
+    } else if !list.is_file() {
         return Err(Error::new(
             "list_missing",
             format!("No mod list at {}.", list.display()),
@@ -777,9 +833,16 @@ fn host(
     let (g, st) = (game(&s)?, store(&s)?);
     launch::refuse_if_running(&g.root)?;
     clean_game(&g)?;
-    let h = Host::open()?;
     let net = net()?;
-    let published = h.publish(&list, &g.root, &net, output.as_deref())?;
+    let published = if keep_published {
+        let pack = h.published()?.expect("checked above").pack;
+        if let Some(out) = &output {
+            files::write_atomic(out, &serde_json::to_vec_pretty(&pack)?)?;
+        }
+        json!({"state": "published", "code": pack.host, "files": pack.files.len(), "bytes": pack.bytes()})
+    } else {
+        h.publish(&list, &g.root, &net, output.as_deref())?
+    };
     let code = if no_upload {
         None
     } else {
@@ -915,13 +978,203 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             ..
         } => Host::open()?.remove(&list.map_or_else(default_list, Ok)?, &what, &net()?),
         Command::Host {
+            command:
+                Some(HostCommand::Vortex {
+                    game,
+                    downloads,
+                    mods,
+                    local,
+                    documents,
+                    ini_before,
+                    collections,
+                    host_files,
+                    name,
+                    output,
+                    work,
+                    threads,
+                    allow_swapped,
+                }),
+            ..
+        } => {
+            let h = Host::open()?;
+            let (found_local, found_docs) = match (&local, &documents) {
+                (Some(l), Some(d)) => (l.clone(), d.clone()),
+                _ => steam::user_folders(&game)?,
+            };
+            let opts = vortex::Options {
+                work: work.unwrap_or_else(|| h.dir.join("cache/vortex")),
+                game,
+                mods,
+                downloads,
+                local: local.unwrap_or(found_local),
+                documents: documents.unwrap_or(found_docs),
+                ini_before,
+                collections,
+                host_files,
+                name,
+                threads,
+                allow_swapped,
+            };
+            let result = vortex::run(&opts, &h, output.as_deref())?;
+            Ok(if json_mode {
+                result
+            } else {
+                json!({ "note": vortex_text(&result) })
+            })
+        }
+        Command::Host {
             list,
             output,
             no_upload,
+            published,
             bind,
             command: None,
-        } => host(list, output, no_upload, bind, json_mode),
+        } => host(list, output, no_upload, published, bind, json_mode),
     }
+}
+
+/// The conversion's review for people: counts, then the lists grouped (all of it is in the review file).
+fn vortex_text(r: &Value) -> String {
+    let v = &r["review"];
+    let count = |x: &Value| x.as_array().map_or(0, Vec::len);
+    let mut out = format!(
+        "Pack \"{}\": {} files ({} to fetch), {} archives, {} plugins; pack file: {}.\n",
+        r["pack"].as_str().unwrap_or(""),
+        r["files"],
+        size(r["bytes"].as_u64().unwrap_or(0)),
+        r["archives"],
+        r["plugins"],
+        r["pack_file"]
+            .as_str()
+            .unwrap_or("none (published.json only)"),
+    );
+    out.push_str(&format!(
+        "\nMatched to an archive: {} ({})\nBase (the game's own): {}\nHost files you listed: {}\nSkipped: {}\nDiffer from every archive member: {}\nArchives that could not be read: {}\nArchives used without Nexus ids (sent by you): {}\nArchives not used: {}\n",
+        v["matched"],
+        size(v["matched_bytes"].as_u64().unwrap_or(0)),
+        v["base"],
+        count(&v["host_listed"]),
+        v["skipped_total"],
+        count(&v["differs"]),
+        count(&v["unreadable_archives"]),
+        count(&v["archives_without_ids"]),
+        v["archives_unused"],
+    ));
+    let section = |out: &mut String, title: &str, items: Vec<String>| {
+        if items.is_empty() {
+            return;
+        }
+        out.push_str(&format!("\n{title}:\n"));
+        for i in items.iter().take(40) {
+            out.push_str(&format!("  {i}\n"));
+        }
+        if items.len() > 40 {
+            out.push_str(&format!("  ... {} more\n", items.len() - 40));
+        }
+    };
+    let mut skipped = vec![];
+    for (reason, folders) in v["skipped"].as_object().into_iter().flatten() {
+        let mut top: Vec<(&String, u64)> = folders
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(f, c)| (f, c.as_u64().unwrap_or(0)))
+            .collect();
+        let total: u64 = top.iter().map(|t| t.1).sum();
+        top.sort_by(|a, b| b.1.cmp(&a.1));
+        let list: Vec<String> = top
+            .iter()
+            .take(6)
+            .map(|(f, c)| format!("{f} {c}"))
+            .collect();
+        let more = if top.len() > 6 { ", ..." } else { "" };
+        skipped.push(format!("{reason}: {total} ({}{more})", list.join(", ")));
+    }
+    section(&mut out, "Skipped", skipped);
+    let mut by_mod: std::collections::BTreeMap<(String, String), Vec<String>> = Default::default();
+    for d in v["differs"].as_array().into_iter().flatten() {
+        let text = |k: &str| d[k].as_str().unwrap_or("").to_owned();
+        by_mod
+            .entry((text("outcome"), text("source")))
+            .or_default()
+            .push(text("path"));
+    }
+    section(
+        &mut out,
+        "Differ from every archive member (outcome, Vortex mod: files)",
+        by_mod
+            .iter()
+            .map(|((o, m), p)| {
+                let more = if p.len() > 3 {
+                    format!(" (+{})", p.len() - 3)
+                } else {
+                    String::new()
+                };
+                format!("{o}, {m}: {}{more}", p[..p.len().min(3)].join(", "))
+            })
+            .collect(),
+    );
+    let names = |x: &Value| -> Vec<String> {
+        x.as_array()
+            .into_iter()
+            .flatten()
+            .map(|i| match i {
+                Value::String(s) => s.clone(),
+                o => format!(
+                    "{} ({})",
+                    o["archive"].as_str().unwrap_or(""),
+                    o.get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("{} files", o["files"]))
+                ),
+            })
+            .collect()
+    };
+    section(
+        &mut out,
+        "Archives that could not be read",
+        names(&v["unreadable_archives"]),
+    );
+    section(
+        &mut out,
+        "Archives used without Nexus ids",
+        names(&v["archives_without_ids"]),
+    );
+    section(
+        &mut out,
+        "Vortex mods with no archive",
+        names(&v["mods_without_archive"]),
+    );
+    section(
+        &mut out,
+        "Licensed files a mod deployed over (base)",
+        names(&v["base_from_mods"]),
+    );
+    section(&mut out, "Host files", names(&v["host_listed"]));
+    section(
+        &mut out,
+        "Host-file patterns that named nothing",
+        names(&v["host_patterns_unused"]),
+    );
+    section(
+        &mut out,
+        "Plugins listed but not in the pack",
+        names(&v["plugins_missing"]),
+    );
+    section(&mut out, "INI settings shared", names(&v["ini_shared"]));
+    section(
+        &mut out,
+        "INI settings left to each player",
+        names(&v["ini_excluded"]),
+    );
+    out.push_str(&format!(
+        "\nRuntime Swapper: {}\nSeconds: {}\nThe whole review: {}\n",
+        v["runtime_swap"],
+        v["seconds"],
+        r["review_file"].as_str().unwrap_or("")
+    ));
+    out
 }
 
 /// Plain-text output: one `key: value` line per field, lists indented.

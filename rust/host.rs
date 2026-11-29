@@ -268,12 +268,16 @@ impl Host {
             files: chosen.into_values().collect(),
         };
         pack.validate()?;
-        members.retain(|h, _| pack.files.iter().any(|e| &e.hash == h));
-        local.retain(|h, _| {
-            pack.files
-                .iter()
-                .any(|e| &e.hash == h && matches!(e.from, From::Host | From::Base))
-        });
+        let all: std::collections::HashSet<&str> =
+            pack.files.iter().map(|e| e.hash.as_str()).collect();
+        let own: std::collections::HashSet<&str> = pack
+            .files
+            .iter()
+            .filter(|e| matches!(e.from, From::Host | From::Base))
+            .map(|e| e.hash.as_str())
+            .collect();
+        members.retain(|h, _| all.contains(h.as_str()));
+        local.retain(|h, _| own.contains(h.as_str()));
         let published = Published {
             pack,
             local,

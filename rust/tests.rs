@@ -1306,3 +1306,424 @@ fn a_journal_from_before_v0_11_still_updates_and_unloads() {
     r.enable(&v2);
     assert_eq!(r.read("Data/SKSE/Plugins/b.ini"), b"b mine");
 }
+
+// A game folder Vortex deployed (`sms host vortex`).
+
+fn md5_hex(bytes: &[u8]) -> String {
+    use md5::Digest;
+    md5::Md5::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn hash_of(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+fn manifest(files: &[(&str, &str)]) -> Vec<u8> {
+    let files: Vec<serde_json::Value> = files
+        .iter()
+        .map(|(rel, source)| serde_json::json!({"relPath": rel, "source": source, "target": ""}))
+        .collect();
+    serde_json::to_vec(&serde_json::json!({"version": 1, "files": files})).unwrap()
+}
+
+/// A Vortex install: archives in downloads/, the deployed game, its manifests, settings, a collection.
+struct Vortex {
+    _dir: tempfile::TempDir,
+    root: PathBuf,
+    opts: crate::vortex::Options,
+    host: Host,
+}
+
+fn vortex_world() -> Vortex {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    // ModA: a FOMOD-style archive (its files under an option folder, renamed by the installer).
+    let mod_a = zip(&[
+        ("fomod/ModuleConfig.xml", b"<config/>"),
+        ("00 Core/A.esp", b"a-plugin"),
+        ("00 Core/textures/a.dds", b"a-texture"),
+        ("00 Core/textures/shared.dds", b"shared"),
+        ("01 Option/A - Option.esp", b"a-option"),
+    ]);
+    // Other: holds the same shared bytes (its own mod), Nexus ids too.
+    let other = zip(&[("textures/shared.dds", b"shared"), ("Other.esp", b"other")]);
+    // NoIds: in no collection, so its files come from the host.
+    let no_ids = zip(&[("NoIds.esp", b"no-ids")]);
+    // The Runtime Swapper's root files, in a 7z.
+    let srs_src = root.join("srs-src");
+    write(&srs_src, "SkyrimRuntimeSwapper.exe", b"swapper");
+    write(&srs_src, "version.dll", b"proxy");
+    write(&srs_src, "RuntimeSwap/manifest.json", br#"{"files": []}"#);
+    let downloads = root.join("downloads");
+    fs::create_dir_all(&downloads).unwrap();
+    sevenz_rust2::compress_to_path(&srs_src, downloads.join("SRS-189855-1-4-0.7z")).unwrap();
+    let srs = fs::read(downloads.join("SRS-189855-1-4-0.7z")).unwrap();
+    fs::write(downloads.join("ModA-100-1-0-1700000000.zip"), &mod_a).unwrap();
+    fs::write(downloads.join("Other-200-1-0.zip"), &other).unwrap();
+    fs::write(downloads.join("NoIds-300-1.zip"), &no_ids).unwrap();
+    fs::write(
+        downloads.join("Broken-400-1.zip"),
+        b"PK\x03\x04 not really a zip",
+    )
+    .unwrap();
+    let collection = serde_json::json!({
+        "info": {"name": "Fake Collection", "domainName": "skyrimspecialedition"},
+        "mods": [
+            {"name": "ModA", "source": {"type": "nexus", "modId": 100, "fileId": 1001, "md5": md5_hex(&mod_a)}},
+            {"name": "Other", "source": {"type": "nexus", "modId": 200, "fileId": 2001, "md5": md5_hex(&other)}},
+            {"name": "SRS", "source": {"type": "nexus", "modId": 189855, "fileId": 9, "md5": md5_hex(&srs)}},
+        ]
+    });
+    write(
+        &root,
+        "collection.json",
+        &serde_json::to_vec(&collection).unwrap(),
+    );
+
+    let g = root.join("game");
+    write(&g, "SkyrimSE.exe", b"exe");
+    write(&g, "SkyrimSELauncher.exe", b"launcher");
+    write(&g, "Data/Skyrim.esm", b"esm");
+    write(&g, "Data/A.esp", b"a-plugin");
+    write(&g, "Data/textures/a.dds", b"a-texture, edited by hand");
+    write(&g, "Data/textures/shared.dds", b"shared");
+    write(&g, "Data/Other.esp", b"other");
+    write(&g, "Data/NoIds.esp", b"no-ids");
+    write(&g, "Data/meshes/lost.nif", b"in no archive");
+    write(&g, "Data/__folder_managed_by_vortex", b"");
+    write(&g, "Data/SKSE/Plugins/cache.bin", b"generated");
+    write(&g, "Data/ShaderCache/x.bin", b"generated");
+    write(&g, "Data/SKSE/Plugins/x.log", b"log");
+    write(&g, "d3dcompiler_47.dll", b"compiler");
+    write(&g, "SkyrimRuntimeSwapper.exe", b"swapper");
+    write(&g, "version.dll", b"proxy");
+    write(&g, "RuntimeSwap/manifest.json", br#"{"files": []}"#);
+    write(
+        &g,
+        "Data/vortex.deployment.json",
+        &manifest(&[
+            ("A.esp", "ModA-100-1-0-1700000000"),
+            ("textures\\a.dds", "ModA-100-1-0-1700000000"),
+            ("textures\\shared.dds", "ModA-100-1-0-1700000000"),
+            ("Other.esp", "Other mod 200 1.0 tag"),
+            ("NoIds.esp", "NoIds-300-1"),
+            ("meshes\\lost.nif", "ModA-100-1-0-1700000000"),
+        ]),
+    );
+    write(
+        &g,
+        "vortex.deployment.dinput.json",
+        &manifest(&[
+            ("SkyrimRuntimeSwapper.exe", "SRS 189855 v1.4.0 tag"),
+            ("version.dll", "SRS 189855 v1.4.0 tag"),
+            ("RuntimeSwap\\manifest.json", "SRS 189855 v1.4.0 tag"),
+        ]),
+    );
+    write(
+        &root,
+        "local/Plugins.txt",
+        b"# comment\n*A.esp\n*Other.esp\n*NoIds.esp\n",
+    );
+    write(
+        &root,
+        "before/Skyrim.ini",
+        b"[General]\nuGridsToLoad=5\nsLanguage=ENGLISH\n[Display]\nfShadowDistance=8000\n",
+    );
+    write(
+        &root,
+        "docs/Skyrim.ini",
+        b"[General]\nuGridsToLoad=7\nsLanguage=ENGLISH\nbAlwaysActive=1\n[Display]\nfShadowDistance=8000\n",
+    );
+    write(
+        &root,
+        "before/SkyrimPrefs.ini",
+        b"[Display]\niSize W=1920\n[Grass]\nfGrassFadeRange=3000\n[Audio]\nfVal0=1.0\n",
+    );
+    write(
+        &root,
+        "docs/SkyrimPrefs.ini",
+        b"[Display]\niSize W=2560\n[Grass]\nfGrassFadeRange=6144\n[Audio]\nfVal0=0.3\n[Bethesda.net]\nuPersistentUuidData0=123\n",
+    );
+    write(
+        &root,
+        "host-files.txt",
+        b"# mine\nd3dcompiler_47.dll\nnothing/*.dll\n",
+    );
+    let opts = crate::vortex::Options {
+        game: g,
+        mods: None,
+        downloads,
+        local: root.join("local"),
+        documents: root.join("docs"),
+        ini_before: Some(root.join("before")),
+        collections: vec![root.join("collection.json")],
+        host_files: Some(root.join("host-files.txt")),
+        name: None,
+        work: root.join("work"),
+        threads: 2,
+        allow_swapped: false,
+    };
+    Vortex {
+        host: Host {
+            dir: root.join("host"),
+        },
+        _dir: dir,
+        root,
+        opts,
+    }
+}
+
+#[test]
+fn vortex_files_match_archive_members_by_content_and_the_rest_is_reviewed() {
+    let v = vortex_world();
+    let (published, report) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    let pack = &published.pack;
+    pack.validate().unwrap();
+    assert_eq!(pack.name, "Fake Collection");
+    let entry = |p: &str| pack.files.iter().find(|e| e.path == p);
+    let archive_of = |p: &str| match &entry(p).unwrap().from {
+        From::Archive { archive, member } => {
+            (pack.archive(archive).unwrap().name.clone(), member.clone())
+        }
+        other => panic!("{p}: {other:?}"),
+    };
+    // Renamed and moved by the installer: matched by content.
+    assert_eq!(
+        archive_of("Data/A.esp"),
+        ("ModA-100-1-0-1700000000.zip".into(), "00 Core/A.esp".into())
+    );
+    // The same bytes in two archives: the mod's own wins.
+    assert_eq!(
+        archive_of("Data/textures/shared.dds").0,
+        "ModA-100-1-0-1700000000.zip"
+    );
+    // A mod folder named otherwise still finds its archive by what it holds.
+    assert_eq!(archive_of("Data/Other.esp").0, "Other-200-1-0.zip");
+    // Edited by hand: reviewed, and the pack names the archive's version.
+    let edited = report
+        .differs
+        .iter()
+        .find(|r| r.path == "Data/textures/a.dds")
+        .unwrap();
+    assert_eq!(edited.outcome, "archive_version");
+    assert_eq!(
+        entry("Data/textures/a.dds").unwrap().hash,
+        hash_of(b"a-texture")
+    );
+    assert_eq!(
+        archive_of("Data/textures/a.dds").1,
+        "00 Core/textures/a.dds"
+    );
+    // Deployed, in no archive at all: reviewed, not shipped.
+    let lost = report
+        .differs
+        .iter()
+        .find(|r| r.path == "Data/meshes/lost.nif")
+        .unwrap();
+    assert_eq!(lost.outcome, "no_archive_version");
+    assert!(entry("Data/meshes/lost.nif").is_none());
+    // No Nexus ids: the host sends it (from the archive), and the review names the archive.
+    assert_eq!(entry("Data/NoIds.esp").unwrap().from, From::Host);
+    assert!(published.members.contains_key(&hash_of(b"no-ids")));
+    assert_eq!(report.archives_without_ids[0]["archive"], "NoIds-300-1.zip");
+    assert_eq!(report.unreadable_archives[0]["archive"], "Broken-400-1.zip");
+    // Host-listed: from the host's own file. A pattern naming nothing is reported.
+    assert_eq!(entry("d3dcompiler_47.dll").unwrap().from, From::Host);
+    assert!(published.local.contains_key(&hash_of(b"compiler")));
+    assert_eq!(
+        report.host_patterns_unused,
+        vec!["nothing/*.dll".to_owned()]
+    );
+    // Generated files, logs, Vortex's markers and the launcher: skipped, by reason and folder.
+    for p in [
+        "Data/SKSE/Plugins/cache.bin",
+        "Data/ShaderCache/x.bin",
+        "Data/SKSE/Plugins/x.log",
+        "Data/__folder_managed_by_vortex",
+        "Data/vortex.deployment.json",
+        "SkyrimSELauncher.exe",
+    ] {
+        assert!(entry(p).is_none(), "{p}");
+    }
+    let skipped = &report.skipped["not deployed by Vortex, in no archive"];
+    assert_eq!(skipped["Data/SKSE"], 1);
+    assert_eq!(skipped["Data/ShaderCache"], 1);
+    assert_eq!(
+        report.skipped["Vortex's own files"].values().sum::<usize>(),
+        3
+    );
+    assert_eq!(
+        report.skipped["game executables (never in a pack)"]["(game folder)"],
+        1
+    );
+    // The base files as base; the Runtime Swapper's root files from its archive.
+    assert_eq!(entry("Data/Skyrim.esm").unwrap().from, From::Base);
+    assert_eq!(entry("SkyrimSE.exe").unwrap().from, From::Base);
+    for p in [
+        "SkyrimRuntimeSwapper.exe",
+        "version.dll",
+        "RuntimeSwap/manifest.json",
+    ] {
+        assert_eq!(archive_of(p).0, "SRS-189855-1-4-0.7z", "{p}");
+    }
+    assert!(crate::rules::runtime_swapper(
+        pack.files.iter().map(|e| e.path.as_str())
+    ));
+    // Plugins as the game has them; INI keys the mods changed, without the player's own.
+    assert_eq!(pack.plugins, vec!["*A.esp", "*Other.esp", "*NoIds.esp"]);
+    assert_eq!(pack.ini["Skyrim.ini"]["General"]["uGridsToLoad"], "7");
+    assert_eq!(pack.ini["Skyrim.ini"]["General"]["bAlwaysActive"], "1");
+    assert!(!pack.ini["Skyrim.ini"]["General"].contains_key("sLanguage"));
+    assert!(!pack.ini["Skyrim.ini"].contains_key("Display"));
+    assert_eq!(
+        pack.ini["SkyrimPrefs.ini"]["Grass"]["fGrassFadeRange"],
+        "6144"
+    );
+    assert_eq!(pack.ini["SkyrimPrefs.ini"].len(), 1);
+    assert_eq!(report.ini_excluded.len(), 3);
+    // Archives the pack uses only: ModA, Other, SRS (with ids).
+    let mut names: Vec<&str> = pack.archives.iter().map(|a| a.name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "ModA-100-1-0-1700000000.zip",
+            "Other-200-1-0.zip",
+            "SRS-189855-1-4-0.7z"
+        ]
+    );
+    assert!(matches!(
+        &pack.archive(&hash_of(&mod_a_bytes(&v))).unwrap().origin,
+        Origin::Nexus {
+            r#mod: 100,
+            file: 1001,
+            ..
+        }
+    ));
+}
+
+fn mod_a_bytes(v: &Vortex) -> Vec<u8> {
+    fs::read(v.opts.downloads.join("ModA-100-1-0-1700000000.zip")).unwrap()
+}
+
+#[test]
+fn a_vortex_file_the_host_lists_is_a_host_file_and_a_second_run_reads_no_archive() {
+    let v = vortex_world();
+    crate::vortex::convert(&v.opts, &v.host).unwrap();
+    let index = v
+        .opts
+        .work
+        .join("archives/ModA-100-1-0-1700000000.zip.json");
+    let listed = fs::metadata(&index).unwrap().modified().unwrap();
+    write(
+        &v.root,
+        "host-files.txt",
+        b"d3dcompiler_47.dll\nData/textures/a.dds\n",
+    );
+    let (published, report) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), listed);
+    let e = published
+        .pack
+        .files
+        .iter()
+        .find(|e| e.path == "Data/textures/a.dds")
+        .unwrap();
+    assert_eq!(
+        (&e.from, e.hash.as_str()),
+        (&From::Host, hash_of(b"a-texture, edited by hand").as_str())
+    );
+    assert!(!report
+        .differs
+        .iter()
+        .any(|r| r.path == "Data/textures/a.dds"));
+}
+
+#[test]
+fn a_swapped_game_is_refused() {
+    let v = vortex_world();
+    let manifest = serde_json::json!({"sourceVersion": "1.7.104", "targetVersion": "1.6.1170", "files": [{
+        "path": "Data/Skyrim.esm",
+        "sourceSha256": "0".repeat(64),
+        "targetSha256": sha256_hex(b"esm"),
+    }]});
+    write(
+        &v.opts.game,
+        "RuntimeSwap/manifest.json",
+        &serde_json::to_vec(&manifest).unwrap(),
+    );
+    let e = crate::vortex::convert(&v.opts, &v.host).err().unwrap();
+    assert_eq!(e.code, "runtime_swapped");
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[test]
+fn a_converted_pack_syncs_from_the_hosts_archives_and_loads_the_vortex_files() {
+    let v = vortex_world();
+    let (published, _) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    // A clean copy of the game: only its base files.
+    let f = v.root.join("friend");
+    write(&f, "game/SkyrimSE.exe", b"exe");
+    write(&f, "game/Data/Skyrim.esm", b"esm");
+    fs::create_dir_all(f.join("local")).unwrap();
+    fs::create_dir_all(f.join("docs")).unwrap();
+    let friend = Game {
+        root: f.join("game"),
+        local: f.join("local"),
+        documents: f.join("docs"),
+    };
+    let store = Store::open(&f.join("store")).unwrap();
+    let net = Net::new(None).unwrap();
+    sync::sync(
+        &published.pack,
+        &friend,
+        &store,
+        &net,
+        None,
+        Some(&published),
+    )
+    .unwrap();
+    let plan = deploy::plan(&published.pack, &friend, &mut store.hashes(), |e| {
+        store.has(&e.hash, e.size).then(|| store.object(&e.hash))
+    })
+    .unwrap();
+    deploy::load(&friend, &plan, &published.pack.name).unwrap();
+    for e in &published.pack.files {
+        let got = fs::read(friend.root.join(&e.path)).unwrap();
+        assert_eq!(hash_of(&got), e.hash, "{}", e.path);
+    }
+    assert_eq!(
+        fs::read(friend.root.join("Data/A.esp")).unwrap(),
+        b"a-plugin"
+    );
+    assert_eq!(
+        fs::read(friend.root.join("SkyrimRuntimeSwapper.exe")).unwrap(),
+        b"swapper"
+    );
+    // The Runtime Swapper keeps Bethesda's launcher slot.
+    assert!(!friend.root.join("SkyrimSELauncher.exe").exists());
+    let ini = String::from_utf8(fs::read(friend.documents.join("Skyrim.ini")).unwrap()).unwrap();
+    assert!(ini.contains("uGridsToLoad=7"));
+}
+
+#[test]
+fn host_file_patterns() {
+    use crate::vortex::matches;
+    assert!(matches("d3dcompiler_47.dll", "D3DCompiler_47.dll"));
+    assert!(matches(
+        "Data/SKSE/Plugins/*.ini",
+        "Data/SKSE/Plugins/a.ini"
+    ));
+    assert!(matches("Data/*.esp", "Data/x/y.esp"));
+    assert!(matches("Data\\Occ_?.esp", "Data/Occ_1.esp"));
+    assert!(!matches("Data/*.esp", "Data/a.esm"));
+}

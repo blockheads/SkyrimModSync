@@ -20,6 +20,7 @@ pub mod sync;
 #[cfg(test)]
 mod tests;
 pub mod update;
+pub mod vortex;
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
