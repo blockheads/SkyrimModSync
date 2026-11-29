@@ -385,6 +385,44 @@ fn a_friend_with_a_key_plays_from_a_github_link_with_no_host_and_unloads_to_the_
 }
 
 #[test]
+fn a_runtime_swapper_pack_leaves_steams_launcher_bethesdas() {
+    let w = world();
+    let swapper = [
+        "version.dll",
+        "SkyrimRuntimeSwapper.exe",
+        "SkyrimRuntimeSwapper.Native",
+        "RuntimeSwap/manifest.json",
+    ];
+    for f in swapper {
+        write(&w.root, &format!("list/B/{f}"), b"swapper");
+    }
+    let root = swapper.map(|f| format!(r#", "{f}""#)).concat();
+    let list = LIST.replace(r#""d3dx9_42.dll""#, &format!(r#""d3dx9_42.dll"{root}"#));
+    write(&w.root, "list/modlist.json", list.as_bytes());
+    let before = w.friend_tree();
+    w.publish();
+    let (addr, stop) = w.serve();
+    w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+
+    w.load();
+    for f in swapper {
+        assert_eq!(w.read(f), b"swapper", "{f} at the game root");
+    }
+    assert_eq!(w.read("skse64_loader.exe"), b"loader");
+    assert_eq!(
+        w.read("SkyrimSELauncher.exe"),
+        b"bethesda",
+        "the swapper checks Steam's launcher is Bethesda's"
+    );
+    let journal = fs::read_to_string(w.friend.root.join(".skyrim-mod-sync/journal.json")).unwrap();
+    assert!(!journal.to_lowercase().contains("skyrimselauncher"));
+
+    deploy::unload(&w.friend).unwrap();
+    assert_eq!(w.friend_tree(), before);
+}
+
+#[test]
 fn a_pack_without_host_files_needs_no_host() {
     let w = world();
     let list = LIST
