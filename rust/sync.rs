@@ -1,6 +1,6 @@
 //! Sync: the store gets every pack file the game lacks. Archives come from Nexus (a Premium key) or
-//! their URL, three at a time, keeping only the files needed; anything else, or any archive that fails,
-//! comes from the host.
+//! their URL, several at a time and unpacked while others download, keeping only the files needed;
+//! anything else, or any archive that fails, comes from the host.
 use crate::{
     archive,
     deploy::{self, Game},
@@ -19,7 +19,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DOWNLOADS: usize = 3;
 /// Archives the host unpacks at once for its own pack.
 const OWN_ARCHIVES: usize = 6;
 
@@ -66,7 +65,7 @@ pub fn fetch_pack(source: &str, net: &Net, direct: Option<SocketAddr>) -> Result
     } else {
         return peer::fetch_pack(source, direct);
     };
-    let pack: Pack = serde_json::from_slice(&bytes)?;
+    let pack = crate::pack::decode(&bytes)?;
     pack.validate()?;
     said_pack(&pack);
     Ok(pack)
@@ -309,31 +308,70 @@ pub fn sync(
         .sum();
     let meter = (to_download > 0).then(|| crate::Meter::new("Downloading mods", to_download));
     let mut failed = vec![];
-    for chunk in jobs.chunks(DOWNLOADS) {
-        let results: Vec<Result<()>> = std::thread::scope(|s| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|(a, es)| s.spawn(|| fetch_archive(a, es, store, net, meter.as_ref())))
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err(Error::new("crashed", "A download thread failed.")))
+    // Downloaders take the next archive from the queue and hand each finished one to the unpackers.
+    // An unpacker may hold a 256 MB RAR member in memory, so those are fewer.
+    let (downloads, unpacks) = crate::config::Settings::load()?.parallel();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let (done, to_unpack) = std::sync::mpsc::channel::<(usize, Result<PathBuf>)>();
+    let to_unpack = std::sync::Mutex::new(to_unpack);
+    let results: Vec<(usize, Result<()>)> = std::thread::scope(|s| {
+        for _ in 0..downloads.min(jobs.len()) {
+            let done = done.clone();
+            let (next, jobs, meter) = (&next, &jobs, meter.as_ref());
+            s.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((a, _)) = jobs.get(i) else { return };
+                if done
+                    .send((i, download_archive(a, store, net, meter)))
+                    .is_err()
+                {
+                    return;
+                }
+            });
+        }
+        drop(done);
+        let unpackers: Vec<_> = (0..unpacks.min(jobs.len()))
+            .map(|_| {
+                let (to_unpack, jobs) = (&to_unpack, &jobs);
+                s.spawn(move || {
+                    let mut out = vec![];
+                    loop {
+                        let got = to_unpack.lock().map(|r| r.recv());
+                        let Ok(Ok((i, path))) = got else { return out };
+                        out.push((i, path.and_then(|p| unpack_archive(&p, &jobs[i].1, store))));
+                    }
                 })
-                .collect()
-        });
-        for ((a, es), r) in chunk.iter().zip(results) {
-            if let Err(e) = r {
-                crate::say(
-                    "archive_from_host",
-                    &format!("{}: {} The host sends it instead.", a.name, e.message),
-                    json!({"archive": a.name, "why": e.message}),
-                );
-                failed.push(a.name.clone());
-                from_host.extend(es.iter().copied());
+            })
+            .collect();
+        unpackers
+            .into_iter()
+            .flat_map(|u| u.join().unwrap_or_default())
+            .collect()
+    });
+    let mut ok = vec![false; jobs.len()];
+    let mut why: BTreeMap<usize, String> = BTreeMap::new();
+    for (i, r) in results {
+        match r {
+            Ok(()) => ok[i] = true,
+            Err(e) => {
+                why.insert(i, e.message);
             }
         }
+    }
+    for (i, (a, es)) in jobs.iter().enumerate() {
+        if ok[i] {
+            continue;
+        }
+        let message = why
+            .remove(&i)
+            .unwrap_or_else(|| "A download thread failed.".into());
+        crate::say(
+            "archive_from_host",
+            &format!("{}: {} The host sends it instead.", a.name, message),
+            json!({"archive": a.name, "why": message}),
+        );
+        failed.push(a.name.clone());
+        from_host.extend(es.iter().copied());
     }
     if let Some(m) = &meter {
         m.finish();
@@ -355,33 +393,35 @@ pub fn sync(
     }))
 }
 
-/// One archive: from the store's downloads, else downloaded; the needed members into the store.
-fn fetch_archive(
+/// One archive's file: from the store's downloads, else downloaded there.
+fn download_archive(
     a: &Archive,
-    entries: &[&Entry],
     store: &Store,
     net: &Net,
     meter: Option<&crate::Meter>,
-) -> Result<()> {
+) -> Result<PathBuf> {
     let cached: PathBuf = store.downloads().join(&a.hash);
-    let path = if cached.is_file() {
-        cached
-    } else {
-        let (url, from) = match &a.origin {
-            Origin::Url { url } => (url.clone(), "its link"),
-            Origin::Nexus { game, r#mod, file } => (net.nexus_link(game, *r#mod, *file)?, "Nexus"),
-        };
-        crate::say(
-            "downloading",
-            &format!(
-                "Downloading {} ({}) from {from}",
-                a.name,
-                crate::size(a.size)
-            ),
-            json!({"archive": a.name, "size": a.size}),
-        );
-        net.download(&url, &store.downloads(), Some((a.size, &a.hash)), meter)?
+    if cached.is_file() {
+        return Ok(cached);
+    }
+    let (url, from) = match &a.origin {
+        Origin::Url { url } => (url.clone(), "its link"),
+        Origin::Nexus { game, r#mod, file } => (net.nexus_link(game, *r#mod, *file)?, "Nexus"),
     };
+    crate::say(
+        "downloading",
+        &format!(
+            "Downloading {} ({}) from {from}",
+            a.name,
+            crate::size(a.size)
+        ),
+        json!({"archive": a.name, "size": a.size}),
+    );
+    net.download(&url, &store.downloads(), Some((a.size, &a.hash)), meter)
+}
+
+/// The needed members of a downloaded archive into the store.
+fn unpack_archive(path: &Path, entries: &[&Entry], store: &Store) -> Result<()> {
     let members: BTreeMap<String, &str> = entries
         .iter()
         .filter_map(|e| match &e.from {
@@ -390,7 +430,7 @@ fn fetch_archive(
         })
         .collect();
     let wanted: BTreeSet<String> = members.keys().cloned().collect();
-    archive::extract(&path, &wanted, |name, r| {
+    archive::extract(path, &wanted, |name, r| {
         store.put(r, members[&files::fold(name)])
     })
 }

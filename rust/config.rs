@@ -30,8 +30,24 @@ pub struct Settings {
     pub local: Option<PathBuf>,
     /// The game's Documents/My Games/Skyrim Special Edition.
     pub documents: Option<PathBuf>,
+    /// Archives downloading at once (default 16: measured, small archives stop gaining past it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downloads: Option<usize>,
+    /// Archives unpacking at once (default: half the processor's threads, 2 to 8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpacks: Option<usize>,
 }
 impl Settings {
+    /// How many archives download and unpack at once: the saved numbers, else the defaults.
+    pub fn parallel(&self) -> (usize, usize) {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        (
+            self.downloads.unwrap_or(16).clamp(1, 64),
+            self.unpacks
+                .unwrap_or((threads / 2).clamp(2, 8))
+                .clamp(1, 64),
+        )
+    }
     pub fn load() -> Result<Self> {
         Ok(files::read_json(&directory()?.join("settings.json")).unwrap_or_default())
     }

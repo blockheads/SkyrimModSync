@@ -40,6 +40,8 @@ const PACK: &str =
     "A pack code (gist id or link), github:OWNER/REPO, a pack URL or file, or a host's code";
 
 #[derive(Subcommand)]
+// Parsed once: the size of the biggest command does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Choose the game, the folder for mods and your Nexus API key (the first run asks by itself).
     Setup {
@@ -56,6 +58,13 @@ enum Command {
         /// Read the Nexus API key from one line of standard input.
         #[arg(long)]
         key_stdin: bool,
+        /// Archives to download at once (default 16).
+        #[arg(long)]
+        downloads: Option<usize>,
+        /// Archives to unpack at once (default: half the processor's threads, 2 to 8). Each can use
+        /// a few hundred MB of memory.
+        #[arg(long)]
+        unpacks: Option<usize>,
     },
     /// Sync a pack and put it in the game; then start Skyrim from Steam. Without a code: the last one.
     /// Lists what is out of sync and asks before downloading.
@@ -98,7 +107,12 @@ enum Command {
     /// What is set up, synced and enabled.
     Status,
     /// Delete synced files the current pack no longer uses.
-    Clean,
+    Clean {
+        /// Also delete the pack's downloaded archives that are fully unpacked (a big pack's are tens
+        /// of GB). The pack still works; a later change to one of those mods downloads it again.
+        #[arg(long)]
+        downloads: bool,
+    },
     /// Share a mod list: publish it, upload the pack to your secret gist, enable it here, and send files
     /// to friends until Ctrl-C.
     #[command(args_conflicts_with_subcommands = true)]
@@ -123,6 +137,8 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+// Parsed once: the size of the biggest command does not matter.
+#[allow(clippy::large_enum_variant)]
 enum HostCommand {
     /// Add a mod to the list: a Nexus file link, or a folder or archive on this PC (`add LIST SOURCE`
     /// also works). Adding the same mod again replaces it; its plugins are added too.
@@ -235,6 +251,7 @@ fn setup(
     documents: Option<PathBuf>,
     key_stdin: bool,
     interactive: bool,
+    parallel: (Option<usize>, Option<usize>),
 ) -> Result<Value> {
     let mut s = Settings::load()?;
     let game = match game.or_else(beside_game).or(s.game.clone()) {
@@ -289,6 +306,35 @@ fn setup(
     s.store = Some(store);
     s.local = Some(local.unwrap_or(found_local));
     s.documents = Some(documents.unwrap_or(found_docs));
+    // How many archives at once: given, saved, or asked once at a terminal (Enter takes the default).
+    let (default_downloads, default_unpacks) = s.parallel();
+    let asking = interactive && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let count =
+        |given: Option<usize>, saved: Option<usize>, question: &str, default: usize| match given
+            .or(saved)
+        {
+            Some(n) => Ok(Some(n)),
+            None if asking => config::ask(question, Some(&default.to_string()), true)?
+                .trim()
+                .parse::<usize>()
+                .ok()
+                .filter(|n| (1..=64).contains(n))
+                .map(Some)
+                .ok_or_else(|| Error::new("invalid_number", "Expected a number from 1 to 64.")),
+            None => Ok(None),
+        };
+    s.downloads = count(
+        parallel.0,
+        s.downloads,
+        "Mods to download at once (more is faster on a fast connection)?",
+        default_downloads,
+    )?;
+    s.unpacks = count(
+        parallel.1,
+        s.unpacks,
+        "Mods to unpack at once (each can use a few hundred MB of memory)?",
+        default_unpacks,
+    )?;
     s.save()?;
 
     let nexus = match config::nexus_key()? {
@@ -332,7 +378,7 @@ fn ready(interactive: bool) -> Result<Settings> {
         .and_then(|b| files::root(&b).ok())
         .is_some_and(|b| Some(b) != s.game);
     if s.game.is_none() || s.store.is_none() || moved {
-        let r = setup(None, None, None, None, false, interactive)?;
+        let r = setup(None, None, None, None, false, interactive, (None, None))?;
         if r["nexus_premium"] != true {
             eprintln!("{NO_KEY}");
         }
@@ -786,6 +832,13 @@ fn upload(h: &Host, net: &Net, interactive: bool) -> Result<String> {
         .ok_or_else(|| Error::new("not_published", "Nothing published."))?
         .pack;
     let files = [("pack.json", serde_json::to_string_pretty(&pack)?)];
+    // GitHub serves a gist file whole only up to 10 MB.
+    if files[0].1.len() > 10_000_000 {
+        return Err(Error::new(
+            "pack_too_big",
+            "This pack is too big for a gist: friends use your host code instead.",
+        ));
+    }
     let description = format!("{} (SkyrimModSync pack)", pack.name);
     let token = config::github_token(interactive)?;
     let saved = match net.gist_save(&token, h.gist().as_deref(), &description, &files) {
@@ -837,7 +890,7 @@ fn host(
     let published = if keep_published {
         let pack = h.published()?.expect("checked above").pack;
         if let Some(out) = &output {
-            files::write_atomic(out, &serde_json::to_vec_pretty(&pack)?)?;
+            skyrim_mod_sync::pack::write(out, &pack)?;
         }
         json!({"state": "published", "code": pack.host, "files": pack.files.len(), "bytes": pack.bytes()})
     } else {
@@ -846,7 +899,13 @@ fn host(
     let code = if no_upload {
         None
     } else {
-        Some(upload(&h, &net, interactive)?)
+        match upload(&h, &net, interactive) {
+            Err(e) if e.code == "pack_too_big" => {
+                skyrim_mod_sync::say("pack_too_big", &e.message, json!({}));
+                None
+            }
+            other => Some(other?),
+        }
     };
     let own = h
         .published()?
@@ -913,7 +972,17 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             local,
             documents,
             key_stdin,
-        } => setup(game, store, local, documents, key_stdin, interactive),
+            downloads,
+            unpacks,
+        } => setup(
+            game,
+            store,
+            local,
+            documents,
+            key_stdin,
+            interactive,
+            (downloads, unpacks),
+        ),
         Command::Enable {
             code,
             yes,
@@ -958,8 +1027,8 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             }
         },
         Command::Status => status(),
-        Command::Clean => {
-            let freed = store(&Settings::load()?)?.clean()?;
+        Command::Clean { downloads } => {
+            let freed = store(&Settings::load()?)?.clean(downloads)?;
             Ok(json!({"state": "cleaned", "freed_bytes": freed}))
         }
         Command::Host {

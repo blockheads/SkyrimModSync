@@ -838,8 +838,51 @@ fn clean_keeps_only_what_the_pack_uses() {
     stop.store(true, Ordering::Relaxed);
     let st = w.store();
     write(&st.root, "objects/ff/ffff", b"stale");
-    assert_eq!(st.clean().unwrap(), 5);
+    assert_eq!(st.clean(false).unwrap(), 5);
     let pack = st.pack().unwrap().unwrap();
+    assert!(pack
+        .files
+        .iter()
+        .filter(|e| e.from != From::Base)
+        .all(|e| st.has(&e.hash, e.size)));
+}
+
+#[test]
+fn clean_with_downloads_deletes_only_fully_unpacked_archives() {
+    let w = world();
+    w.publish();
+    let (addr, stop) = w.serve();
+    w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+    let st = w.store();
+    let pack = st.pack().unwrap().unwrap();
+    let kept = |st: &crate::store::Store| {
+        pack.archives
+            .iter()
+            .filter(|a| st.downloads().join(&a.hash).is_file())
+            .count()
+    };
+    let before = kept(&st);
+    assert!(before > 0, "the sync kept no archive");
+    // One archive's file missing from the store: that archive stays.
+    let (e, archive) = pack
+        .files
+        .iter()
+        .find_map(|e| match &e.from {
+            From::Archive { archive, .. } if st.downloads().join(archive).is_file() => {
+                Some((e, archive.clone()))
+            }
+            _ => None,
+        })
+        .unwrap();
+    let object = st.object(&e.hash);
+    let bytes = fs::read(&object).unwrap();
+    fs::remove_file(&object).unwrap();
+    st.clean(true).unwrap();
+    assert!(st.downloads().join(&archive).is_file());
+    fs::write(&object, bytes).unwrap();
+    assert!(st.clean(true).unwrap() > 0);
+    assert_eq!(kept(&st), 0);
     assert!(pack
         .files
         .iter()

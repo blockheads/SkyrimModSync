@@ -74,8 +74,22 @@ impl Store {
         hash::Cache::open(&self.root.join("hashes.json"))
     }
     /// Removes objects and downloads the current pack doesn't use; returns the bytes freed.
-    pub fn clean(&self) -> Result<u64> {
+    /// `downloads`: also the pack's own archives, once every file needed from one is unpacked (a later
+    /// pack wanting another of its files downloads it again).
+    pub fn clean(&self, downloads: bool) -> Result<u64> {
         let pack = self.pack()?;
+        let mut unpacked: BTreeSet<&str> = BTreeSet::new();
+        if let (true, Some(p)) = (downloads, &pack) {
+            unpacked = p.archives.iter().map(|a| a.hash.as_str()).collect();
+            for e in &p.files {
+                if let crate::pack::From::Archive { archive, .. } = &e.from {
+                    if !self.has(&e.hash, e.size) {
+                        unpacked.remove(archive.as_str());
+                    }
+                }
+            }
+        }
+        let downloads_dir = self.downloads();
         let keep: BTreeSet<String> = pack
             .iter()
             .flat_map(|p| {
@@ -95,7 +109,8 @@ impl Store {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            if !keep.contains(&name) {
+            let done = unpacked.contains(name.as_str()) && path.parent() == Some(&downloads_dir);
+            if !keep.contains(&name) || done {
                 freed += fs::metadata(&path)?.len();
                 fs::remove_file(&path)?;
             }

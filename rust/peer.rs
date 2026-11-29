@@ -120,8 +120,9 @@ type Accepted = Mutex<Option<(Offer, Vec<PathBuf>)>>;
 /// An accepted offer, where each file goes, and the offset each resumes from.
 type Decided = (Offer, Vec<PathBuf>, Vec<u64>);
 
+/// The pack as JSON and gzipped, what is published, and where reports go.
 #[derive(Clone)]
-struct Handler(Arc<(Vec<u8>, Published, Option<Inbox>)>);
+struct Handler(Arc<(Vec<u8>, Published, Option<Inbox>)>, Arc<Vec<u8>>);
 
 impl std::fmt::Debug for Handler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -170,6 +171,7 @@ impl Handler {
             words.next().and_then(|o| o.parse::<u64>().ok()),
         ) {
             (Some("pack"), None, None) => send.write_all(&self.0 .0).await.map_err(failure)?,
+            (Some("pack.gz"), None, None) => send.write_all(&self.1).await.map_err(failure)?,
             (Some("file"), Some(hash), Some(offset)) => {
                 let (me, hash) = (self.clone(), hash.to_owned());
                 let path = tokio::task::spawn_blocking(move || me.0 .1.file(&hash))
@@ -370,6 +372,7 @@ pub fn serve(
     stop: impl Fn() -> bool,
 ) -> Result<()> {
     let pack = serde_json::to_vec(&published.pack)?;
+    let gz = Arc::new(crate::pack::encode(&published.pack)?);
     runtime()?.block_on(async {
         let mut builder = Endpoint::builder(presets::N0).secret_key(key);
         if let Some(addr) = bind {
@@ -381,7 +384,7 @@ pub fn serve(
         let endpoint = builder.bind().await.map_err(failure)?;
         let id = endpoint.id().to_string();
         let router = Router::builder(endpoint)
-            .accept(ALPN, Handler(Arc::new((pack, published, inbox))))
+            .accept(ALPN, Handler(Arc::new((pack, published, inbox)), gz))
             .spawn();
         ready(&id);
         while !stop() {
@@ -422,14 +425,23 @@ async fn ask(conn: &Connection, request: &str) -> Result<iroh::endpoint::RecvStr
 pub fn fetch_pack(code: &str, direct: Option<SocketAddr>) -> Result<Pack> {
     runtime()?.block_on(async {
         let (endpoint, conn) = connect(code, direct).await?;
-        let bytes = ask(&conn, "pack")
-            .await?
-            .read_to_end(256 << 20)
-            .await
-            .map_err(failure)?;
+        // Gzipped if the host can (an older host cuts the stream at the unknown request).
+        let gz = match ask(&conn, "pack.gz").await {
+            Ok(mut recv) => recv.read_to_end(256 << 20).await.unwrap_or_default(),
+            Err(_) => vec![],
+        };
+        let bytes = if gz.is_empty() {
+            ask(&conn, "pack")
+                .await?
+                .read_to_end(256 << 20)
+                .await
+                .map_err(failure)?
+        } else {
+            gz
+        };
         conn.close(0u32.into(), b"done");
         endpoint.close().await;
-        let pack: Pack = serde_json::from_slice(&bytes)?;
+        let pack = crate::pack::decode(&bytes)?;
         pack.validate()?;
         Ok(pack)
     })

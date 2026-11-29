@@ -41,6 +41,9 @@ struct App {
     store: String,
     key: String,
     key_saved: bool,
+    /// Archives to download and to unpack at once.
+    downloads: usize,
+    unpacks: usize,
     code: String,
     shared: Arc<Mutex<Shared>>,
 }
@@ -133,6 +136,8 @@ impl App {
             store: show(store),
             key: String::new(),
             key_saved: config::nexus_key().ok().flatten().is_some(),
+            downloads: s.parallel().0,
+            unpacks: s.parallel().1,
             code,
             shared,
         }
@@ -159,6 +164,7 @@ impl App {
             path(&self.store),
             self.key.trim().to_owned(),
         );
+        let parallel = (Some(self.downloads), Some(self.unpacks));
         let (shared, ctx) = (self.shared.clone(), ctx.clone());
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
@@ -173,7 +179,7 @@ impl App {
                 } else {
                     (None, None)
                 };
-                setup(game, store, local, documents, false, false)?;
+                setup(game, store, local, documents, false, false, parallel)?;
                 let s = Settings::load()?;
                 work(&s, &shared)?;
                 let mut sh = shared.lock().unwrap();
@@ -324,6 +330,14 @@ impl eframe::App for App {
                                 "optional: Premium downloads from Nexus"
                             };
                             ui.add(wide(&mut self.key).password(true).hint_text(hint));
+                            ui.end_row();
+                            ui.label("Download at once");
+                            ui.add(egui::DragValue::new(&mut self.downloads).range(1..=64))
+                                .on_hover_text("Mods downloading at the same time. More is faster on a fast connection.");
+                            ui.end_row();
+                            ui.label("Unpack at once");
+                            ui.add(egui::DragValue::new(&mut self.unpacks).range(1..=64))
+                                .on_hover_text("Mods unpacking at the same time. Each can use a few hundred MB of memory.");
                             ui.end_row();
                         });
                 });

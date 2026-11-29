@@ -873,9 +873,8 @@ pub fn run(opts: &Options, host: &Host, output: Option<&Path>) -> Result<Value> 
     let (published, mut report) = convert(opts, host)?;
     let start = Instant::now();
     files::write_json(&host.dir.join("published.json"), &published)?;
-    let pack_json = serde_json::to_vec_pretty(&published.pack)?;
     if let Some(out) = output {
-        files::write_atomic(out, &pack_json)?;
+        crate::pack::write(out, &published.pack)?;
     }
     report
         .seconds
@@ -887,7 +886,7 @@ pub fn run(opts: &Options, host: &Host, output: Option<&Path>) -> Result<Value> 
         "state": "converted",
         "pack": pack.name,
         "pack_file": output,
-        "pack_json_bytes": pack_json.len(),
+        "pack_gz_bytes": crate::pack::encode(&published.pack)?.len(),
         "files": pack.files.len(),
         "bytes": pack.bytes(),
         "archives": pack.archives.len(),

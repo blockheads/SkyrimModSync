@@ -410,7 +410,7 @@ impl Host {
         let (published, mods) = self.resolve(&list, dir, game, net)?;
         files::write_json(&self.dir.join("published.json"), &published)?;
         if let Some(out) = output {
-            files::write_atomic(out, &serde_json::to_vec_pretty(&published.pack)?)?;
+            crate::pack::write(out, &published.pack)?;
         }
         let pack = &published.pack;
         Ok(json!({

@@ -64,6 +64,40 @@ pub struct Pack {
     pub reports: Vec<String>,
 }
 
+/// A pack as sent and saved: compact JSON, gzipped (a 175,000-file pack is 76 MB of JSON, 9 MB so).
+pub fn encode(pack: &Pack) -> Result<Vec<u8>> {
+    use std::io::Write;
+    let mut gz = flate2::write::GzEncoder::new(vec![], flate2::Compression::default());
+    gz.write_all(&serde_json::to_vec(pack)?)?;
+    Ok(gz.finish()?)
+}
+
+/// A pack from `encode`'s bytes or plain JSON; not validated.
+pub fn decode(bytes: &[u8]) -> Result<Pack> {
+    if bytes.starts_with(&[0x1f, 0x8b]) {
+        use std::io::Read;
+        let mut json = vec![];
+        flate2::read::GzDecoder::new(bytes)
+            .take(1 << 30)
+            .read_to_end(&mut json)?;
+        return Ok(serde_json::from_slice(&json)?);
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Writes a pack file: gzipped when the name ends in .gz, else readable JSON.
+pub fn write(path: &std::path::Path, pack: &Pack) -> Result<()> {
+    let gz = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("gz"));
+    let bytes = if gz {
+        encode(pack)?
+    } else {
+        serde_json::to_vec_pretty(pack)?
+    };
+    files::write_atomic(path, &bytes)
+}
+
 impl Pack {
     pub fn validate(&self) -> Result<()> {
         let bad = |m: String| Err(Error::new("invalid_pack", m));
@@ -166,6 +200,15 @@ pub(crate) fn sample() -> Pack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_encoded_pack_and_plain_json_both_decode() {
+        let p = sample();
+        let gz = encode(&p).unwrap();
+        assert!(gz.starts_with(&[0x1f, 0x8b]));
+        assert_eq!(decode(&gz).unwrap(), p);
+        assert_eq!(decode(&serde_json::to_vec_pretty(&p).unwrap()).unwrap(), p);
+        assert!(decode(b"\x1f\x8bnot gzip").is_err());
+    }
     #[test]
     fn a_sample_pack_is_valid() {
         sample().validate().unwrap();

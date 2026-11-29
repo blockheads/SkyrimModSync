@@ -105,7 +105,7 @@ next to the list. Nothing arrives without your yes.
 - sms checks for a newer release every time it starts and asks before updating (`sms update` any time;
   `SMS_NO_UPDATE=1` turns the check off).
 - `sms check [code]` lists what is out of sync without downloading.
-- `sms status` shows what is set up and enabled; `sms clean` frees space from old versions.
+- `sms status` shows what is set up and enabled; `sms clean` frees space from old versions; `sms clean --downloads` also deletes the downloaded archives once they are unpacked.
 - Everyone needs the same Skyrim version and edition (Anniversary content included or not). Game `.bsa`
   files and Creation Club plugins (`cc*.esm`/`.esl`, `_ResourcePack.esl`, and `Skyrim.ccc`, which lists them) are the
   exception: a friend missing
