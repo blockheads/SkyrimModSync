@@ -145,7 +145,13 @@ pub fn plan(
             (_, Some(src)) => places.push((e.path.clone(), src)),
         }
     }
-    if let Some(loader) = pack.files.iter().find(|e| fold(&e.path) == LOADER) {
+    // The Runtime Swapper wants Bethesda's launcher there: players start SKSE themselves.
+    let swapper = rules::runtime_swapper(pack.files.iter().map(|e| e.path.as_str()));
+    if let Some(loader) = pack
+        .files
+        .iter()
+        .find(|e| !swapper && fold(&e.path) == LOADER)
+    {
         let own = (same.get(LOADER) == Some(&true)).then(|| game.root.join(&index[LOADER]));
         if let Some(src) = source(loader).or(own) {
             places.push((LAUNCHER.to_owned(), src));

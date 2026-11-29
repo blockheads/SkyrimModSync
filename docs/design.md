@@ -14,7 +14,9 @@ Decisions (2026-11-25):
   a token asked once). A pack with no host-only files needs no host online. Short codes would need a lookup service
   we run; not worth it while codes are copy-pasted.
 - **No mod manager for players.** Enable / disable deploy the pack into the game folder, Vortex-style, journaled;
-  players start Skyrim from Steam (SKSE's loader sits in Steam's launcher slot).
+  players start Skyrim from Steam (SKSE's loader sits in Steam's launcher slot). A pack with Skyrim Runtime
+  Swapper (its root SkyrimRuntimeSwapper.exe; it refuses a launcher that isn't Bethesda's) leaves the slot
+  alone (2026-11-29); its players start SKSE themselves.
 - **Double-click for players** (v0.7): `sms` in the Skyrim folder, run with no command, asks the mods folder, the
   Nexus key and the pack code once; later runs take the last code with Enter. One command for hosts: `sms host`.
 - **Nexus only through the user's own API key** (Premium downloads; `sms setup` asks; without Premium the host saves
@@ -107,7 +109,7 @@ any failure / no key → those files from the host
 ```
 one walk of the game folder (folded path → real casing)
 plan: Dir, Aside (friend's Data/ files not in the pack), Place (hardlink; config copied;
-      SKSE's loader in SkyrimSELauncher.exe), User (Plugins.txt, loadorder.txt, INIs merged)
+      SKSE's loader in SkyrimSELauncher.exe, unless the pack has the Runtime Swapper), User (Plugins.txt, loadorder.txt, INIs merged)
 journal.json written once → carried out → `loaded` marker
 disable: journal backwards, each step tolerant of one that never ran; interrupted = undone first
 ```

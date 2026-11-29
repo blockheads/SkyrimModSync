@@ -50,6 +50,15 @@ pub fn executable(path: &str) -> bool {
     !n.contains('/') && n.starts_with("skyrimse") && n.contains(".exe")
 }
 
+/// Skyrim Runtime Swapper (Gate to Sovngarde) is in a pack when its root SkyrimRuntimeSwapper.exe is:
+/// the one name only it ships (its version.dll proxy is a common name). It downgrades the game at launch
+/// and refuses to run unless SkyrimSELauncher.exe is Bethesda's, so such a pack leaves that slot alone.
+pub fn runtime_swapper<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
+    paths
+        .into_iter()
+        .any(|p| fold(p) == "skyrimruntimeswapper.exe")
+}
+
 /// What a game folder itself may contribute: the licensed files (matched, never sent) and SKSE's own
 /// root files. Anything else there may be Bethesda's or private; it must be an MO2 mod to be shared.
 pub fn from_game_folder(path: &str) -> bool {
@@ -163,6 +172,12 @@ mod tests {
         assert!(!ignored("Data/SKSE/Plugins/BugFixesSSE.dll"));
         assert!(ignored("Data/SKSE/Plugins/logs/tp_client.1.log"));
         assert!(ignored("Data/SKSE/Plugins/logs/tp_client.log.1"));
+    }
+    #[test]
+    fn the_runtime_swapper_is_its_root_exe() {
+        assert!(runtime_swapper(["Data/A.esp", "SKYRIMRUNTIMESWAPPER.EXE"]));
+        assert!(!runtime_swapper(["version.dll", "skse64_loader.exe"]));
+        assert!(!runtime_swapper(["Data/SkyrimRuntimeSwapper.exe"]));
     }
     #[test]
     fn a_game_folder_gives_only_licensed_matches_and_skse() {
