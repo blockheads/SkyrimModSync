@@ -13,8 +13,8 @@ turn it off afterwards to get their own game back.
 3. It lists what your game lacks (mods, game files from the host, your own mods it sets aside while the
    pack is on). **Download and enable** gets it and turns the pack on, saying each step as it goes
    (downloads show their speed and time left; **Cancel** stops, keeping what finished).
-4. Start Skyrim from Steam (SKSE starts with it). A pack with Skyrim Runtime Swapper keeps Steam's launcher
-   Bethesda's, as the swapper requires: start SKSE yourself.
+4. Start Skyrim from Steam (SKSE starts with it). If the host's game is another version than yours (a
+   downgraded one, say), enable puts the host's game files in and disable puts yours back.
 
 **Send reports** sends your host the files their list names (a mod's exported logs or crash reports
 from the last week): the first press lists them, the second sends them, and your host accepts first

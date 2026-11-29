@@ -31,16 +31,12 @@ pub fn protected(path: &str) -> bool {
         || name == "data/_resourcepack.bsa"
 }
 
-/// Licensed files the host sends when a friend's is missing or another version: the BSAs and the
-/// Creation Club / Anniversary plugins (cc*.esm/esl, _ResourcePack.esl) and Skyrim.ccc, which names the
-/// cc plugins the game loads.
+/// Licensed files the host sends when a friend's is missing or another version: the game's plugins,
+/// BSAs and executable (a pack made on a downgraded game needs that game version everywhere), the
+/// Creation Club / Anniversary plugins and Skyrim.ccc, which names the cc plugins the game loads.
+/// Steam's and Bink's DLLs never travel.
 pub fn host_sends(path: &str) -> bool {
-    let n = fold(path);
-    protected(path)
-        && (n.ends_with(".bsa")
-            || n.starts_with("data/cc")
-            || n == "data/_resourcepack.esl"
-            || n == "skyrim.ccc")
+    protected(path) && !["steam_api64.dll", "bink2w64.dll"].contains(&fold(path).as_str())
 }
 
 /// Game executables and the launcher slot: no pack source may name one (except SkyrimSE.exe as base).
@@ -50,13 +46,15 @@ pub fn executable(path: &str) -> bool {
     !n.contains('/') && n.starts_with("skyrimse") && n.contains(".exe")
 }
 
-/// Skyrim Runtime Swapper (Gate to Sovngarde) is in a pack when its root SkyrimRuntimeSwapper.exe is:
-/// the one name only it ships (its version.dll proxy is a common name). It downgrades the game at launch
-/// and refuses to run unless SkyrimSELauncher.exe is Bethesda's, so such a pack leaves that slot alone.
-pub fn runtime_swapper<'a>(paths: impl IntoIterator<Item = &'a str>) -> bool {
-    paths
-        .into_iter()
-        .any(|p| fold(p) == "skyrimruntimeswapper.exe")
+/// Skyrim Runtime Swapper's own files (it downgrades the game while it runs). A pack carries the
+/// downgraded game files instead (`host_sends`), so the swapper stays out and Steam starts SKSE as usual.
+/// Its version.dll is a common name: the converter leaves it out only beside these.
+pub fn runtime_swapper(path: &str) -> bool {
+    let n = fold(path);
+    n == "skyrimruntimeswapper.exe"
+        || n == "skyrimruntimeswapper.native"
+        || n == "proton-experimental-instructions.txt"
+        || n.starts_with("runtimeswap/")
 }
 
 /// What a game folder itself may contribute: the licensed files (matched, never sent) and SKSE's own
@@ -143,7 +141,7 @@ mod tests {
         assert!(!stays("Data/Skyrim - Interface.bsa"));
     }
     #[test]
-    fn the_host_sends_licensed_bsas_and_creation_club_plugins_only() {
+    fn the_host_sends_licensed_game_files_but_not_steams_dlls() {
         for p in [
             "Data/Skyrim - Textures0.bsa",
             "data/ccBGSSSE001-Fish.BSA",
@@ -151,13 +149,16 @@ mod tests {
             "Data/ccQDRSSE001-SurvivalMode.esl",
             "Data/_ResourcePack.esl",
             "skyrim.CCC",
+            "Data/Skyrim.esm",
+            "Data/Update.esm",
+            "SkyrimSE.exe",
         ] {
             assert!(host_sends(p), "{p}");
         }
         for p in [
-            "Data/Skyrim.esm",
-            "Data/Update.esm",
-            "SkyrimSE.exe",
+            "steam_api64.dll",
+            "bink2w64.dll",
+            "SkyrimSELauncher.exe",
             "Data/SomeMod.bsa",
             "Data/ccMine.esp",
         ] {
@@ -174,10 +175,21 @@ mod tests {
         assert!(ignored("Data/SKSE/Plugins/logs/tp_client.log.1"));
     }
     #[test]
-    fn the_runtime_swapper_is_its_root_exe() {
-        assert!(runtime_swapper(["Data/A.esp", "SKYRIMRUNTIMESWAPPER.EXE"]));
-        assert!(!runtime_swapper(["version.dll", "skse64_loader.exe"]));
-        assert!(!runtime_swapper(["Data/SkyrimRuntimeSwapper.exe"]));
+    fn the_runtime_swappers_own_files() {
+        for p in [
+            "SKYRIMRUNTIMESWAPPER.EXE",
+            "SkyrimRuntimeSwapper.Native",
+            "RuntimeSwap/patches/forward/a.hdiff",
+        ] {
+            assert!(runtime_swapper(p), "{p}");
+        }
+        for p in [
+            "version.dll",
+            "skse64_loader.exe",
+            "Data/SkyrimRuntimeSwapper.exe",
+        ] {
+            assert!(!runtime_swapper(p), "{p}");
+        }
     }
     #[test]
     fn a_game_folder_gives_only_licensed_matches_and_skse() {

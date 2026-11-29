@@ -385,44 +385,6 @@ fn a_friend_with_a_key_plays_from_a_github_link_with_no_host_and_unloads_to_the_
 }
 
 #[test]
-fn a_runtime_swapper_pack_leaves_steams_launcher_bethesdas() {
-    let w = world();
-    let swapper = [
-        "version.dll",
-        "SkyrimRuntimeSwapper.exe",
-        "SkyrimRuntimeSwapper.Native",
-        "RuntimeSwap/manifest.json",
-    ];
-    for f in swapper {
-        write(&w.root, &format!("list/B/{f}"), b"swapper");
-    }
-    let root = swapper.map(|f| format!(r#", "{f}""#)).concat();
-    let list = LIST.replace(r#""d3dx9_42.dll""#, &format!(r#""d3dx9_42.dll"{root}"#));
-    write(&w.root, "list/modlist.json", list.as_bytes());
-    let before = w.friend_tree();
-    w.publish();
-    let (addr, stop) = w.serve();
-    w.sync("github:fake/pack", Some("friend"), Some(addr));
-    stop.store(true, Ordering::Relaxed);
-
-    w.load();
-    for f in swapper {
-        assert_eq!(w.read(f), b"swapper", "{f} at the game root");
-    }
-    assert_eq!(w.read("skse64_loader.exe"), b"loader");
-    assert_eq!(
-        w.read("SkyrimSELauncher.exe"),
-        b"bethesda",
-        "the swapper checks Steam's launcher is Bethesda's"
-    );
-    let journal = fs::read_to_string(w.friend.root.join(".skyrim-mod-sync/journal.json")).unwrap();
-    assert!(!journal.to_lowercase().contains("skyrimselauncher"));
-
-    deploy::unload(&w.friend).unwrap();
-    assert_eq!(w.friend_tree(), before);
-}
-
-#[test]
 fn a_pack_without_host_files_needs_no_host() {
     let w = world();
     let list = LIST
@@ -592,14 +554,34 @@ fn each_player_keeps_their_own_language_voices() {
 }
 
 #[test]
-fn other_game_files_that_differ_still_stop_the_sync() {
+fn steams_own_dlls_that_differ_still_stop_the_sync() {
     let w = world();
-    write(&w.friend.root, "Data/Skyrim.esm", b"another version");
+    write(&w.root, "game/steam_api64.dll", b"steam");
+    write(&w.friend.root, "steam_api64.dll", b"another version");
     w.publish();
     let net = w.net(Some("friend"));
     let pack = sync::fetch_pack("github:fake/pack", &net, None).unwrap();
     let err = sync::sync(&pack, &w.friend, &w.store(), &net, None, None).unwrap_err();
     assert_eq!(err.code, "game_differs");
+}
+
+#[test]
+fn a_friend_on_another_game_version_gets_the_hosts_and_gets_their_own_back() {
+    let w = world();
+    write(&w.friend.root, "Data/Skyrim.esm", b"esm 1.7");
+    write(&w.friend.root, "SkyrimSE.exe", b"exe 1.7");
+    let before = w.friend_tree();
+    w.publish();
+    let (addr, stop) = w.serve();
+    w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+    w.load();
+    assert_eq!(w.read("Data/Skyrim.esm"), b"esm");
+    assert_eq!(w.read("SkyrimSE.exe"), b"exe");
+    deploy::unload(&w.friend).unwrap();
+    assert_eq!(w.read("Data/Skyrim.esm"), b"esm 1.7");
+    assert_eq!(w.read("SkyrimSE.exe"), b"exe 1.7");
+    assert_eq!(w.friend_tree(), before);
 }
 
 #[test]
@@ -1512,10 +1494,10 @@ fn vortex_world() -> Vortex {
         ini_before: Some(root.join("before")),
         collections: vec![root.join("collection.json")],
         host_files: Some(root.join("host-files.txt")),
+        add: vec![],
         name: None,
         work: root.join("work"),
         threads: 2,
-        allow_swapped: false,
     };
     Vortex {
         host: Host {
@@ -1620,19 +1602,17 @@ fn vortex_files_match_archive_members_by_content_and_the_rest_is_reviewed() {
         report.skipped["game executables (never in a pack)"]["(game folder)"],
         1
     );
-    // The base files as base; the Runtime Swapper's root files from its archive.
+    // The base files as base.
     assert_eq!(entry("Data/Skyrim.esm").unwrap().from, From::Base);
     assert_eq!(entry("SkyrimSE.exe").unwrap().from, From::Base);
+    // The Runtime Swapper stays out: the pack carries the game as it is downgraded.
     for p in [
         "SkyrimRuntimeSwapper.exe",
         "version.dll",
         "RuntimeSwap/manifest.json",
     ] {
-        assert_eq!(archive_of(p).0, "SRS-189855-1-4-0.7z", "{p}");
+        assert!(entry(p).is_none(), "{p}");
     }
-    assert!(crate::rules::runtime_swapper(
-        pack.files.iter().map(|e| e.path.as_str())
-    ));
     // Plugins as the game has them; INI keys the mods changed, without the player's own.
     assert_eq!(pack.plugins, vec!["*A.esp", "*Other.esp", "*NoIds.esp"]);
     assert_eq!(pack.ini["Skyrim.ini"]["General"]["uGridsToLoad"], "7");
@@ -1645,17 +1625,10 @@ fn vortex_files_match_archive_members_by_content_and_the_rest_is_reviewed() {
     );
     assert_eq!(pack.ini["SkyrimPrefs.ini"].len(), 1);
     assert_eq!(report.ini_excluded.len(), 3);
-    // Archives the pack uses only: ModA, Other, SRS (with ids).
+    // Archives the pack uses only: ModA and Other (with ids); the Runtime Swapper's is left out.
     let mut names: Vec<&str> = pack.archives.iter().map(|a| a.name.as_str()).collect();
     names.sort();
-    assert_eq!(
-        names,
-        [
-            "ModA-100-1-0-1700000000.zip",
-            "Other-200-1-0.zip",
-            "SRS-189855-1-4-0.7z"
-        ]
-    );
+    assert_eq!(names, ["ModA-100-1-0-1700000000.zip", "Other-200-1-0.zip"]);
     assert!(matches!(
         &pack.archive(&hash_of(&mod_a_bytes(&v))).unwrap().origin,
         Origin::Nexus {
@@ -1668,6 +1641,38 @@ fn vortex_files_match_archive_members_by_content_and_the_rest_is_reviewed() {
 
 fn mod_a_bytes(v: &Vortex) -> Vec<u8> {
     fs::read(v.opts.downloads.join("ModA-100-1-0-1700000000.zip")).unwrap()
+}
+
+#[test]
+fn a_mod_archive_put_on_top_is_sent_by_the_host_and_loads_last() {
+    let mut v = vortex_world();
+    let coop = zip(&[
+        ("Coop.esp", b"coop-plugin"),
+        ("SKSE/Plugins/Coop.dll", b"coop-dll"),
+        ("textures/a.dds", b"coop-texture"),
+    ]);
+    write(&v.root, "Coop-1.0.zip", &coop);
+    v.opts.add = vec![v.root.join("Coop-1.0.zip")];
+    let (published, report) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    let pack = &published.pack;
+    for (path, bytes) in [
+        ("Data/Coop.esp", &b"coop-plugin"[..]),
+        ("Data/SKSE/Plugins/Coop.dll", b"coop-dll"),
+        // It wins over the Vortex mod's file at the same path.
+        ("Data/textures/a.dds", b"coop-texture"),
+    ] {
+        let e: Vec<_> = pack.files.iter().filter(|e| e.path == path).collect();
+        assert_eq!(e.len(), 1, "{path}");
+        assert_eq!(
+            (&e[0].from, e[0].hash.clone()),
+            (&From::Host, hash_of(bytes))
+        );
+        let on_disk = published.file(&e[0].hash).unwrap().unwrap();
+        assert_eq!(fs::read(on_disk).unwrap(), bytes, "{path}");
+    }
+    assert_eq!(pack.plugins.last().unwrap(), "*Coop.esp");
+    assert_eq!(pack.loadorder.last().unwrap(), "Coop.esp");
+    assert_eq!(report.added.len(), 3);
 }
 
 #[test]
@@ -1703,20 +1708,42 @@ fn a_vortex_file_the_host_lists_is_a_host_file_and_a_second_run_reads_no_archive
 }
 
 #[test]
-fn a_swapped_game_is_refused() {
+fn a_swapper_game_gives_its_downgraded_files_once_they_are_there() {
     let v = vortex_world();
-    let manifest = serde_json::json!({"sourceVersion": "1.7.104", "targetVersion": "1.6.1170", "files": [{
-        "path": "Data/Skyrim.esm",
-        "sourceSha256": "0".repeat(64),
-        "targetSha256": sha256_hex(b"esm"),
-    }]});
+    let game = &v.opts.game;
+    let installed = fs::read(game.join("Data/Skyrim.esm")).unwrap();
+    let manifest = serde_json::json!({"sourceVersion": "1.7.104", "targetVersion": "1.6.1170", "files": [
+        {"path": "Data/Skyrim.esm", "sourceSha256": sha256_hex(&installed), "targetSha256": sha256_hex(b"esm 1.6")},
+        {"path": "SkyrimSELauncher.exe", "sourceSha256": "0".repeat(64), "targetSha256": "1".repeat(64)},
+    ]});
     write(
-        &v.opts.game,
+        game,
         "RuntimeSwap/manifest.json",
         &serde_json::to_vec(&manifest).unwrap(),
     );
+    // As installed: refused, and it says to start Skyrim.
     let e = crate::vortex::convert(&v.opts, &v.host).err().unwrap();
-    assert_eq!(e.code, "runtime_swapped");
+    assert_eq!(e.code, "runtime_not_downgraded");
+    assert!(e.message.contains("Data/Skyrim.esm") && !e.message.contains("Launcher"));
+    // While Skyrim runs the file is the downgraded one: the pack names it, the host sends the copy.
+    write(game, "Data/Skyrim.esm", b"esm 1.6");
+    let (published, _) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    let esm = |p: &crate::peer::Published| {
+        p.pack
+            .files
+            .iter()
+            .find(|e| e.path == "Data/Skyrim.esm")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(esm(&published).hash, hash_of(b"esm 1.6"));
+    assert_eq!(esm(&published).from, From::Base);
+    let copy = &published.local[&hash_of(b"esm 1.6")];
+    assert!(copy.starts_with(&v.host.dir) && fs::read(copy).unwrap() == b"esm 1.6");
+    // Skyrim closed, the game is as installed again: the kept copy still serves.
+    write(game, "Data/Skyrim.esm", &installed);
+    let (again, _) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    assert_eq!(esm(&again).hash, hash_of(b"esm 1.6"));
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1766,12 +1793,8 @@ fn a_converted_pack_syncs_from_the_hosts_archives_and_loads_the_vortex_files() {
         fs::read(friend.root.join("Data/A.esp")).unwrap(),
         b"a-plugin"
     );
-    assert_eq!(
-        fs::read(friend.root.join("SkyrimRuntimeSwapper.exe")).unwrap(),
-        b"swapper"
-    );
-    // The Runtime Swapper keeps Bethesda's launcher slot.
-    assert!(!friend.root.join("SkyrimSELauncher.exe").exists());
+    // The Runtime Swapper is not in the pack.
+    assert!(!friend.root.join("SkyrimRuntimeSwapper.exe").exists());
     let ini = String::from_utf8(fs::read(friend.documents.join("Skyrim.ini")).unwrap()).unwrap();
     assert!(ini.contains("uGridsToLoad=7"));
 }

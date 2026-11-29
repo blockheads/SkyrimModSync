@@ -176,6 +176,10 @@ enum HostCommand {
         /// A file of paths or patterns (`*`, `?`), one per line, of files you send yourself.
         #[arg(long)]
         host_files: Option<PathBuf>,
+        /// A mod archive (its files relative to Data/) to put on top of the Vortex install; you send
+        /// its files yourself. Repeatable.
+        #[arg(long)]
+        add: Vec<PathBuf>,
         /// The pack's name (default: the first collection's).
         #[arg(long)]
         name: Option<String>,
@@ -188,9 +192,6 @@ enum HostCommand {
         /// Archives read at once.
         #[arg(long, default_value_t = 8)]
         threads: usize,
-        /// Go on although Skyrim Runtime Swapper has the game swapped.
-        #[arg(long)]
-        allow_swapped: bool,
     },
     /// Take a mod out of the list, with its plugins: its name, Nexus link or local path.
     Remove {
@@ -1057,11 +1058,11 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
                     ini_before,
                     collections,
                     host_files,
+                    add,
                     name,
                     output,
                     work,
                     threads,
-                    allow_swapped,
                 }),
             ..
         } => {
@@ -1080,9 +1081,9 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
                 ini_before,
                 collections,
                 host_files,
+                add,
                 name,
                 threads,
-                allow_swapped,
             };
             let result = vortex::run(&opts, &h, output.as_deref())?;
             Ok(if json_mode {

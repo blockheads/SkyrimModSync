@@ -14,9 +14,11 @@ Decisions (2026-11-25):
   a token asked once). A pack with no host-only files needs no host online. Short codes would need a lookup service
   we run; not worth it while codes are copy-pasted.
 - **No mod manager for players.** Enable / disable deploy the pack into the game folder, Vortex-style, journaled;
-  players start Skyrim from Steam (SKSE's loader sits in Steam's launcher slot). A pack with Skyrim Runtime
-  Swapper (its root SkyrimRuntimeSwapper.exe; it refuses a launcher that isn't Bethesda's) leaves the slot
-  alone (2026-11-29); its players start SKSE themselves.
+  players start Skyrim from Steam (SKSE's loader sits in Steam's launcher slot). A host whose game is
+  downgraded (Skyrim Runtime Swapper, 1.7.104 to 1.6.1170) shares the downgraded game files themselves: the
+  host sends every licensed file a friend's differs in, SkyrimSE.exe and the .esm files too (2026-11-29; before,
+  only BSAs and Creation Club files, and a swapper pack left the launcher slot alone). The swapper stays out of
+  the pack, so Steam's Play starts SKSE as for any pack. Steam's and Bink's DLLs never travel.
 - **Double-click for players** (v0.7): `sms` in the Skyrim folder, run with no command, asks the mods folder, the
   Nexus key and the pack code once; later runs take the last code with Enter. One command for hosts: `sms host`.
 - **Nexus only through the user's own API key** (Premium downloads; `sms setup` asks; without Premium the host saves
@@ -98,8 +100,11 @@ game folder walked once, hashed once (work/hashes.json):
     has exactly one member at that path; else not shipped); not in them → skipped
 plugins = Plugins.txt lines, loadorder = loadorder.txt; ini = keys that differ from --ini-before minus the
   player's (SkyrimPrefs Display/Controls/Launcher, Audio, Bethesda.net, CreationsMenu, store flags)
-Runtime Swapper: its manifest's SHA-256s say whether the game is swapped (a session on): refused
-  (--allow-swapped). Its root files are ordinary archive members (no SkyrimSE*.exe among them)
+Runtime Swapper: the pack needs the downgraded game files, which are in the game only while Skyrim runs
+  (or after the swapper's persistent downgrade). The converter checks each against the swapper's manifest
+  (SHA-256), copies it to host/runtime/ (what the pack names and the host sends; a copy from an earlier run
+  serves once the game is restored) and refuses (runtime_not_downgraded) when one is neither. The swapper's
+  own files (its exe, version.dll, RuntimeSwap/) are left out
 ```
 
 Measured 2026-11-29 (Gate to Sovngarde + 2 add-ons, 188,834 files / 128 GB, 2,208 archives / 66 GB, SSD, 28
@@ -143,7 +148,7 @@ any failure / no key → those files from the host
 ```
 one walk of the game folder (folded path → real casing)
 plan: Dir, Aside (friend's Data/ files not in the pack), Place (hardlink; config copied;
-      SKSE's loader in SkyrimSELauncher.exe, unless the pack has the Runtime Swapper), User (Plugins.txt, loadorder.txt, INIs merged)
+      SKSE's loader in SkyrimSELauncher.exe), User (Plugins.txt, loadorder.txt, INIs merged)
       Same (the game has the pack's file already: the friend's), Keep (kept files back, below)
 journal.json {pack, ops} written once → carried out → `loaded` marker (v0.10 journals: a bare op list,
       read as is; a place's hash comes from its source, a store object's name)

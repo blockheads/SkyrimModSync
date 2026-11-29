@@ -41,13 +41,13 @@ pub struct Options {
     pub collections: Vec<PathBuf>,
     /// Paths or patterns (`*`, `?`) of files the host sends itself, one per line.
     pub host_files: Option<PathBuf>,
+    /// Mod archives (files relative to Data/) put on top of the Vortex install: the host sends them.
+    pub add: Vec<PathBuf>,
     pub name: Option<String>,
     /// The archive index and hash cache.
     pub work: PathBuf,
     /// Archives read at once (each holds at most one 256 MB RAR member in memory).
     pub threads: usize,
-    /// Go on although Skyrim Runtime Swapper has the game swapped (a session running).
-    pub allow_swapped: bool,
 }
 
 /// One archive as indexed: remembered by name, size and modification time.
@@ -364,6 +364,8 @@ pub struct Report {
     /// Licensed files a mod deployed over (the pack names them as base; the host sends the BSAs/cc ones).
     pub base_from_mods: Vec<String>,
     pub host_listed: Vec<String>,
+    /// Files of the archives put on top (`add`).
+    pub added: Vec<String>,
     /// Host-file patterns that named nothing.
     pub host_patterns_unused: Vec<String>,
     /// Skipped files: reason → folder → count.
@@ -392,49 +394,82 @@ fn folder_of(path: &str, depth: usize) -> String {
     parts[..(parts.len() - 1).min(depth)].join("/")
 }
 
-/// SHA-256 of the files Skyrim Runtime Swapper patches, against its manifest: "original" (1.7.104 as
-/// installed), "swapped" (a session's downgraded file) or "other".
-fn runtime_swap(game: &Path) -> Result<(Value, Vec<String>)> {
+/// The downgraded game files of a game with Skyrim Runtime Swapper, copied to `keep` (the swapper
+/// only has them in the game while Skyrim runs, or after its persistent downgrade): folded path -> the
+/// copy. Each is checked against the swapper's manifest; a copy from an earlier run serves when the game
+/// is back on its installed version. None without the swapper.
+type Downgraded = HashMap<String, PathBuf>;
+fn downgraded(game: &Path, keep: &Path) -> Result<Option<(Value, Downgraded)>> {
     use sha2::Digest;
     let Some(manifest) =
         files::find(game, "RuntimeSwap").and_then(|d| files::find(&d, "manifest.json"))
     else {
-        return Ok((Value::Null, vec![]));
+        return Ok(None);
+    };
+    let sha256 = |p: &Path| -> Result<String> {
+        let mut h = sha2::Sha256::new();
+        std::io::copy(&mut std::fs::File::open(p)?, &mut h)?;
+        Ok(h.finalize().iter().map(|x| format!("{x:02x}")).collect())
     };
     let v: Value = files::read_json(&manifest)?;
     let mut states = BTreeMap::new();
-    let mut swapped = vec![];
+    let mut copies = Downgraded::new();
+    let mut lacking = vec![];
     for f in v["files"].as_array().into_iter().flatten() {
-        let Some(rel) = f["path"].as_str() else {
+        let (Some(rel), Some(target)) = (f["path"].as_str(), f["targetSha256"].as_str()) else {
             continue;
         };
-        let real = find_path(game, rel);
-        let state = match real {
-            None => "missing".to_owned(),
-            Some(p) => {
-                let mut h = sha2::Sha256::new();
-                std::io::copy(&mut std::fs::File::open(&p)?, &mut h)?;
-                let sha: String = h.finalize().iter().map(|x| format!("{x:02x}")).collect();
-                if Some(sha.as_str()) == f["sourceSha256"].as_str() {
-                    "original".to_owned()
-                } else if Some(sha.as_str()) == f["targetSha256"].as_str() {
-                    swapped.push(rel.to_owned());
-                    "swapped".to_owned()
-                } else {
-                    "other".to_owned()
-                }
-            }
+        if !rules::protected(rel) || f["sourceSha256"].as_str() == Some(target) {
+            continue;
+        }
+        files::relative(rel)?;
+        let copy = keep.join(rel);
+        let in_game = match find_path(game, rel) {
+            Some(p) if sha256(&p)? == target => Some(p),
+            _ => None,
         };
-        states.insert(rel.to_owned(), state);
+        let state = if let Some(p) = in_game {
+            if let Some(dir) = copy.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::copy(&p, &copy)?;
+            // The game may have closed (and the swapper restored the file) while it was read.
+            if sha256(&copy)? == target {
+                "downgraded"
+            } else {
+                "changed while copying"
+            }
+        } else if copy.is_file() && sha256(&copy)? == target {
+            "downgraded (kept from an earlier run)"
+        } else {
+            "not downgraded"
+        };
+        if state.starts_with("downgraded") {
+            copies.insert(fold(rel), copy);
+        } else {
+            lacking.push(rel.to_owned());
+        }
+        states.insert(rel.to_owned(), state.to_owned());
     }
-    Ok((
+    if !lacking.is_empty() {
+        return Err(Error::new(
+            "runtime_not_downgraded",
+            format!(
+                "This game uses Skyrim Runtime Swapper, and the pack needs its Skyrim {} files, which are only in the game while Skyrim runs: start Skyrim (stay in the main menu), run this again, then quit. Not downgraded now: {}.",
+                v["targetVersion"].as_str().unwrap_or("downgraded"),
+                lacking.join(", ")
+            ),
+        ));
+    }
+    Ok(Some((
         json!({
             "from": v["sourceVersion"],
             "to": v["targetVersion"],
             "files": states,
+            "note": "The pack carries these downgraded files; the swapper itself stays out.",
         }),
-        swapped,
-    ))
+        copies,
+    )))
 }
 
 /// A '/'-path under `root`, each part matched without case.
@@ -477,17 +512,14 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
         clock = Instant::now();
     };
 
-    let (swap, swapped) = runtime_swap(&game)?;
-    report.runtime_swap = swap;
-    if !swapped.is_empty() && !opts.allow_swapped {
-        return Err(Error::new(
-            "runtime_swapped",
-            format!(
-                "Skyrim Runtime Swapper has the game swapped ({}): a session is running or ended badly. Quit Skyrim and retry (--allow-swapped to go on anyway).",
-                swapped.join(", ")
-            ),
-        ));
-    }
+    let swapper = downgraded(&game, &host.dir.join("runtime"))?;
+    let runtime = match swapper {
+        Some((state, copies)) => {
+            report.runtime_swap = state;
+            Some(copies)
+        }
+        None => None,
+    };
 
     let manifest = manifests(&game)?;
     let patterns = rules::lines(opts.host_files.as_deref())?;
@@ -516,6 +548,13 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
         }
         if vortex_file(&rel) {
             skip(&mut report, "Vortex's own files", &rel);
+        } else if runtime.is_some() && (rules::runtime_swapper(&rel) || fold(&rel) == "version.dll")
+        {
+            skip(
+                &mut report,
+                "Skyrim Runtime Swapper (the pack has the downgraded game instead)",
+                &rel,
+            );
         } else if rules::ignored(&rel) {
             skip(&mut report, "logs, saves, crash dumps, sms's state", &rel);
         } else if rules::stays(&rel) {
@@ -528,6 +567,11 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
             if manifest.contains_key(&fold(&rel)) {
                 report.base_from_mods.push(rel.clone());
             }
+            // A downgraded game file: its kept copy is what the pack names and the host sends.
+            let path = runtime
+                .as_ref()
+                .and_then(|r| r.get(&fold(&rel)).cloned())
+                .unwrap_or(path);
             keep.push((rel, path, Kind::Base));
         } else if listed.is_some() {
             keep.push((rel, path, Kind::Host));
@@ -794,14 +838,45 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
             format!("No Plugins.txt in {}.", opts.local.display()),
         )
     })?;
-    let plugins = rules::lines(Some(&plugins_txt))?;
-    let loadorder = match files::find(&opts.local, "loadorder.txt") {
+    let mut plugins = rules::lines(Some(&plugins_txt))?;
+    let mut loadorder = match files::find(&opts.local, "loadorder.txt") {
         Some(p) => rules::lines(Some(&p))?,
         None => plugins
             .iter()
             .map(|p| p.trim_start_matches('*').to_owned())
             .collect(),
     };
+    // Mod archives on top (a mod that is not in Vortex): their files win, their plugins load last,
+    // and the host sends them.
+    for extra in &opts.add {
+        let archive = std::fs::canonicalize(extra)?;
+        let label = archive
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned());
+        for m in archive::members(&archive)? {
+            let path = format!("Data/{}", m.name);
+            files::relative(&path)?;
+            if rules::ignored(&path) || rules::protected(&path) || rules::executable(&path) {
+                continue;
+            }
+            chosen.retain(|e| fold(&e.path) != fold(&path));
+            members.insert(m.hash.clone(), (archive.clone(), m.name.clone()));
+            let plugin = !m.name.contains('/') && rules::plugin_name(&m.name).is_ok();
+            if plugin && !loadorder.iter().any(|p| fold(p) == fold(&m.name)) {
+                plugins.retain(|p| fold(p.trim_start_matches('*')) != fold(&m.name));
+                plugins.push(format!("*{}", m.name));
+                loadorder.push(m.name.clone());
+            }
+            report.added.push(path.clone());
+            chosen.push(Entry {
+                path,
+                size: m.size,
+                hash: m.hash,
+                r#mod: label.clone(),
+                from: From::Host,
+            });
+        }
+    }
     let present: HashSet<String> = chosen
         .iter()
         .filter_map(|e| e.path.strip_prefix("Data/").map(fold))
