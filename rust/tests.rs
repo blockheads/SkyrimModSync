@@ -1761,7 +1761,7 @@ fn real_vortex_pack_enables_into_a_clean_copy() {
         .pack
         .files
         .iter()
-        .filter(|e| e.from != From::Base)
+        .filter(|e| e.from != From::Base || !game.root.join(&e.path).is_file())
         .map(|e| e.hash.as_str())
         .collect();
     for (hash, path) in &local {
