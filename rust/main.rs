@@ -438,15 +438,26 @@ fn check_text(c: &sync::Check) -> String {
     out
 }
 
+/// Another pack (or a load cut short) comes out first; the same pack stays on and is updated in place.
+fn clean_unless(g: &Game, pack: &str) -> Result<()> {
+    if g.state() == deploy::State::Loaded(pack.to_owned()) {
+        return Ok(());
+    }
+    clean_game(g)
+}
+
 fn do_load(g: &Game, st: &Store) -> Result<Value> {
-    clean_game(g)?;
     let pack = st
         .pack()?
         .ok_or_else(|| Error::new("not_synced", "Nothing synced yet: `sms enable <code>`."))?;
-    let plan = deploy::plan(&pack, g, &mut st.hashes(), |e| {
+    clean_unless(g, &pack.name)?;
+    let mut cache = st.hashes();
+    let plan = deploy::plan(&pack, g, &mut cache, |e| {
         st.has(&e.hash, e.size).then(|| st.object(&e.hash))
     })?;
-    deploy::load(g, &plan, &pack.name)
+    let loaded = deploy::load(g, &plan, &pack.name)?;
+    deploy::remember(g, &plan, &mut cache)?;
+    Ok(loaded)
 }
 
 const PLAY: &str = "Start Skyrim from Steam. Disable puts your game back as it was.";
@@ -472,9 +483,16 @@ fn enable(
 ) -> Result<Value> {
     let (g, st) = (game(s)?, store(s)?);
     launch::refuse_if_running(&g.root)?;
-    clean_game(&g)?;
     let net = net()?;
-    let synced = match choose(code, direct, &st, &net)? {
+    let chosen = choose(code, direct, &st, &net)?;
+    clean_unless(
+        &g,
+        match &chosen {
+            Chosen::Own(own) => &own.pack.name,
+            Chosen::Code(_, pack) => &pack.name,
+        },
+    )?;
+    let synced = match chosen {
         Chosen::Own(own) => sync::sync(&own.pack, &g, &st, &net, None, Some(&own))?,
         Chosen::Code(source, pack) => {
             if !ask(&sync::check(&pack, &g, &st)?)? {
@@ -491,6 +509,7 @@ fn enable(
     Ok(json!({
         "state": "enabled",
         "pack": loaded["pack"],
+        "kept_yours": loaded["kept_yours"].as_array().filter(|a| !a.is_empty()),
         "downloaded_archives": synced["archives"],
         "from_host": format!(
             "{} files, {}",

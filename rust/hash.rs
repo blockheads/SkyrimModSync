@@ -118,6 +118,27 @@ impl Cache {
         }
         Ok(out.into_iter().map(Option::unwrap).collect())
     }
+    /// Files just written with known contents (a store object linked or copied in): remembered as
+    /// they are on disk now, without reading them.
+    pub fn remember(&mut self, files: Vec<(PathBuf, String)>) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        for (path, hash) in files {
+            if let Ok((size, modified)) = stamp(&path) {
+                let key = path.to_string_lossy().into_owned();
+                self.seen.insert(
+                    key,
+                    Seen {
+                        size,
+                        modified,
+                        hash,
+                    },
+                );
+            }
+        }
+        self.save()
+    }
     pub fn one(&mut self, path: &Path) -> Result<(u64, String)> {
         Ok(self.many(&[path.to_path_buf()])?.remove(0))
     }

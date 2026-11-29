@@ -4,7 +4,7 @@ use crate::{
     deploy::{self, Game},
     host::Host,
     net::Net,
-    pack::{From, Origin},
+    pack::{Entry, From, Origin, Pack},
     peer,
     store::Store,
     sync,
@@ -853,4 +853,418 @@ fn the_host_shares_its_pack_in_a_secret_gist() {
     stop.store(true, Ordering::Relaxed);
     w.load();
     assert_eq!(w.read("Data/A.esp"), b"a-plugin");
+}
+
+// Keeping what the player and the game make, and updating in place: hand-built packs, every file in
+// the store, a game with the player's own old mods in it.
+
+struct Rig {
+    _dir: tempfile::TempDir,
+    game: Game,
+    store: Store,
+}
+
+fn rig() -> Rig {
+    let dir = tempfile::tempdir().unwrap();
+    let r = dir.path().to_path_buf();
+    write(&r, "game/SkyrimSE.exe", b"exe");
+    write(&r, "game/Data/Skyrim.esm", b"esm");
+    write(&r, "game/Data/Old.esp", b"the player's old mod");
+    write(
+        &r,
+        "game/Data/MCM/Settings/Old.ini",
+        b"the player's old mod's settings",
+    );
+    write(&r, "game/dinput8.dll", b"the player's own dll");
+    write(&r, "game/d3dx9_42.dll", b"the player's other dll");
+    write(&r, "docs/Skyrim.ini", b"[General]\nuGridsToLoad=9\n");
+    fs::create_dir_all(r.join("local")).unwrap();
+    Rig {
+        game: Game {
+            root: r.join("game"),
+            local: r.join("local"),
+            documents: r.join("docs"),
+        },
+        store: Store::open(&r.join("store")).unwrap(),
+        _dir: dir,
+    }
+}
+
+impl Rig {
+    /// A pack "Big" of these files, all in the store.
+    fn pack(&self, files: &[(&str, &[u8])]) -> Pack {
+        let files = files
+            .iter()
+            .map(|(path, bytes)| {
+                let hash = blake3::hash(bytes).to_hex().to_string();
+                self.store.put(&mut &bytes[..], &hash).unwrap();
+                Entry {
+                    path: path.to_string(),
+                    size: bytes.len() as u64,
+                    hash,
+                    r#mod: None,
+                    from: From::Host,
+                }
+            })
+            .collect();
+        Pack {
+            schema: crate::pack::SCHEMA,
+            name: "Big".into(),
+            host: String::new(),
+            plugins: vec!["*Mod.esp".into()],
+            loadorder: vec!["Skyrim.esm".into(), "Mod.esp".into()],
+            ini: Default::default(),
+            archives: vec![],
+            files,
+            reports: vec![],
+        }
+    }
+    fn plan(&self, pack: &Pack) -> deploy::Plan {
+        deploy::plan(pack, &self.game, &mut self.store.hashes(), |e| {
+            self.store
+                .has(&e.hash, e.size)
+                .then(|| self.store.object(&e.hash))
+        })
+        .unwrap()
+    }
+    /// What `sms enable` does after the sync: another pack out; this one in, or updated when it is on.
+    fn enable(&self, pack: &Pack) -> (deploy::Plan, serde_json::Value) {
+        if self.game.state() != deploy::State::Loaded(pack.name.clone()) {
+            deploy::unload(&self.game).unwrap();
+        }
+        let mut cache = self.store.hashes();
+        let plan = deploy::plan(pack, &self.game, &mut cache, |e| {
+            self.store
+                .has(&e.hash, e.size)
+                .then(|| self.store.object(&e.hash))
+        })
+        .unwrap();
+        let done = deploy::load(&self.game, &plan, &pack.name).unwrap();
+        deploy::remember(&self.game, &plan, &mut cache).unwrap();
+        (plan, done)
+    }
+    fn read(&self, rel: &str) -> Vec<u8> {
+        fs::read(self.game.root.join(rel)).unwrap_or_else(|_| panic!("no {rel}"))
+    }
+    /// What the player or the game writes: a new file (as editors and games do), never into the
+    /// store object a pack file is linked to.
+    fn put(&self, rel: &str, bytes: &[u8]) {
+        let _ = fs::remove_file(self.game.root.join(rel));
+        write(&self.game.root, rel, bytes);
+    }
+    /// The game folders without our own folder (which holds what is kept while no pack is on).
+    fn vanilla(&self) -> BTreeMap<String, Vec<u8>> {
+        tree(&[&self.game.root, &self.game.local, &self.game.documents])
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("0:.skyrim-mod-sync/"))
+            .collect()
+    }
+}
+
+const INI: &str = "Data/SKSE/Plugins/";
+
+#[test]
+fn config_files_follow_the_three_way_rule_across_updates_and_disable() {
+    let r = rig();
+    let before = r.vanilla();
+    let v1 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/SKSE/Plugins/a.ini", b"a1"),
+        ("Data/SKSE/Plugins/b.ini", b"b1"),
+        ("Data/SKSE/Plugins/c.ini", b"c1"),
+        ("Data/SKSE/Plugins/d.json", b"d1"),
+    ]);
+    r.enable(&v1);
+    // a: untouched; b, c: the player's settings; d: rewritten with the pack's exact text.
+    r.put(&format!("{INI}b.ini"), b"b mine");
+    r.put(&format!("{INI}c.ini"), b"c mine");
+    r.put(&format!("{INI}d.json"), b"d1");
+    let v2 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/SKSE/Plugins/a.ini", b"a2"),
+        ("Data/SKSE/Plugins/b.ini", b"b1"),
+        ("Data/SKSE/Plugins/c.ini", b"c2"),
+        ("Data/SKSE/Plugins/d.json", b"d2"),
+    ]);
+    let (plan, done) = r.enable(&v2);
+    assert!(plan.update.is_some(), "the pack stays on: updated in place");
+    assert_eq!(
+        r.read(&format!("{INI}a.ini")),
+        b"a2",
+        "untouched: the pack's new version"
+    );
+    assert_eq!(
+        r.read(&format!("{INI}b.ini")),
+        b"b mine",
+        "the pack didn't change it: theirs"
+    );
+    assert_eq!(
+        r.read(&format!("{INI}c.ini")),
+        b"c mine",
+        "both changed: theirs stays"
+    );
+    assert_eq!(
+        r.read(&format!("{INI}c.ini.sms-new")),
+        b"c2",
+        "the pack's beside it"
+    );
+    assert_eq!(r.read(&format!("{INI}d.json")), b"d2");
+    assert_eq!(plan.conflicts, ["Data/SKSE/Plugins/c.ini"]);
+    assert_eq!(done["kept_yours"][0], "Data/SKSE/Plugins/c.ini");
+
+    // Disable gives the folder back; the player's settings wait for the next enable.
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+    let (plan, _) = r.enable(&v2);
+    assert!(plan.update.is_none());
+    assert!(plan.conflicts.is_empty(), "reported once");
+    assert_eq!(r.read(&format!("{INI}a.ini")), b"a2");
+    assert_eq!(r.read(&format!("{INI}b.ini")), b"b mine");
+    assert_eq!(r.read(&format!("{INI}c.ini")), b"c mine");
+    assert_eq!(
+        r.read(&format!("{INI}c.ini.sms-new")),
+        b"c2",
+        "still beside it"
+    );
+
+    // Disabled, the host changes b: the player's edit still wins, now as a conflict.
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+    let v3 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/SKSE/Plugins/a.ini", b"a2"),
+        ("Data/SKSE/Plugins/b.ini", b"b3"),
+        ("Data/SKSE/Plugins/c.ini", b"c2"),
+        ("Data/SKSE/Plugins/d.json", b"d2"),
+    ]);
+    let (plan, _) = r.enable(&v3);
+    assert_eq!(plan.conflicts, ["Data/SKSE/Plugins/b.ini"]);
+    assert_eq!(r.read(&format!("{INI}b.ini")), b"b mine");
+    assert_eq!(r.read(&format!("{INI}b.ini.sms-new")), b"b3");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn a_pack_file_the_player_changed_goes_back_to_the_packs_version() {
+    let r = rig();
+    let before = r.vanilla();
+    let v1 = r.pack(&[("Data/Mod.esp", b"esp"), ("Data/meshes/m.nif", b"mesh")]);
+    r.enable(&v1);
+    r.put("Data/meshes/m.nif", b"mesh, edited");
+    let (plan, _) = r.enable(&v1);
+    assert!(plan.update.is_some());
+    assert_eq!(r.read("Data/meshes/m.nif"), b"mesh");
+    r.put("Data/meshes/m.nif", b"mesh, edited");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(
+        r.vanilla(),
+        before,
+        "not kept: only configs are the player's"
+    );
+    r.enable(&v1);
+    assert_eq!(r.read("Data/meshes/m.nif"), b"mesh");
+}
+
+#[test]
+fn files_the_game_makes_stay_and_come_back_while_the_players_old_mods_stay_aside() {
+    let r = rig();
+    let before = r.vanilla();
+    let v1 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/SKSE/Plugins/po3_Tweaks.dll", b"dll"),
+    ]);
+    let (_, done) = r.enable(&v1);
+    assert_eq!(done["set_aside"], 3, "Old.esp, its settings, Skyrim.esm");
+    assert!(!r.game.root.join("Data/Old.esp").exists());
+    // The game and its plugins write their own files while the pack is on.
+    r.put("Data/SKSE/Plugins/po3_Tweaks.ini", b"generated");
+    r.put("Data/SKSE/Plugins/Foo_ImGui.ini", b"layout");
+    r.put("Data/NewDir/plugin data.json", b"{}");
+    r.put("Data/MCM/Settings/Old.ini", b"written again by the game");
+
+    let v2 = r.pack(&[
+        ("Data/Mod.esp", b"esp 2"),
+        ("Data/SKSE/Plugins/po3_Tweaks.dll", b"dll"),
+    ]);
+    let (plan, _) = r.enable(&v2);
+    assert!(plan.update.is_some());
+    assert_eq!(r.read("Data/SKSE/Plugins/po3_Tweaks.ini"), b"generated");
+    assert_eq!(r.read("Data/NewDir/plugin data.json"), b"{}");
+    assert!(!r.game.root.join("Data/Old.esp").exists(), "still aside");
+
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before, "the game's files leave with the pack");
+    assert_eq!(
+        r.read("Data/MCM/Settings/Old.ini"),
+        b"the player's old mod's settings"
+    );
+
+    let (_, done) = r.enable(&v2);
+    assert_eq!(done["kept"], 4);
+    assert_eq!(r.read("Data/SKSE/Plugins/po3_Tweaks.ini"), b"generated");
+    assert_eq!(r.read("Data/SKSE/Plugins/Foo_ImGui.ini"), b"layout");
+    assert_eq!(r.read("Data/NewDir/plugin data.json"), b"{}");
+    assert_eq!(
+        r.read("Data/MCM/Settings/Old.ini"),
+        b"written again by the game"
+    );
+    assert!(
+        !r.game.root.join("Data/Old.esp").exists(),
+        "the old mod is aside again"
+    );
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn an_update_touches_only_what_changed_and_disable_restores_the_folder() {
+    use deploy::Step;
+    let r = rig();
+    let before = r.vanilla();
+    let v1 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/textures/same.dds", b"same"),
+        ("Data/textures/changed.dds", b"changed 1"),
+        ("Data/textures/dropped.dds", b"dropped"),
+        ("dinput8.dll", b"the pack's dll"),
+    ]);
+    r.enable(&v1);
+    let same = r.game.root.join("Data/textures/same.dds");
+    let hashes: serde_json::Value =
+        serde_json::from_slice(&fs::read(r.store.root.join("hashes.json")).unwrap()).unwrap();
+    assert!(
+        hashes.get(same.to_string_lossy().as_ref()).is_some(),
+        "what enable linked in is remembered, not read again by the update"
+    );
+    let stamp = fs::metadata(&same).unwrap().modified().unwrap();
+    let v2 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/textures/same.dds", b"same"),
+        ("Data/textures/changed.dds", b"changed 2"),
+        ("Data/textures/added.dds", b"added"),
+        ("d3dx9_42.dll", b"the pack's other dll"),
+    ]);
+    let (plan, done) = r.enable(&v2);
+    let steps = &plan.update.as_ref().unwrap().steps;
+    let names = |f: fn(&Step) -> Option<&String>| -> Vec<&str> {
+        let mut v: Vec<&str> = steps.iter().filter_map(f).map(String::as_str).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(
+        names(|s| match s {
+            Step::Place { path, .. } => Some(path),
+            _ => None,
+        }),
+        [
+            "Data/textures/added.dds",
+            "Data/textures/changed.dds",
+            "d3dx9_42.dll"
+        ]
+    );
+    assert_eq!(
+        names(|s| match s {
+            Step::Remove { path } => Some(path),
+            _ => None,
+        }),
+        ["Data/textures/dropped.dds"]
+    );
+    assert_eq!(
+        names(|s| match s {
+            Step::Restore { path } | Step::Backup { path } => Some(path),
+            _ => None,
+        }),
+        ["d3dx9_42.dll", "dinput8.dll"],
+        "the player's dll back, their other one into the backup"
+    );
+    assert_eq!(steps.len(), 6, "nothing else: no folders, no settings");
+    assert_eq!(
+        (done["updated"].as_u64(), done["removed"].as_u64()),
+        (Some(3), Some(2))
+    );
+    assert_eq!(fs::metadata(&same).unwrap().modified().unwrap(), stamp);
+    assert_eq!(r.read("Data/textures/changed.dds"), b"changed 2");
+    assert!(!r.game.root.join("Data/textures/dropped.dds").exists());
+    assert_eq!(r.read("dinput8.dll"), b"the player's own dll");
+    assert_eq!(r.read("d3dx9_42.dll"), b"the pack's other dll");
+    // Again with nothing new: nothing to do.
+    let (plan, _) = r.enable(&v2);
+    assert!(plan.update.unwrap().steps.is_empty());
+
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+    assert!(
+        !r.game.root.join(".skyrim-mod-sync").exists(),
+        "nothing kept: no folder left"
+    );
+}
+
+#[test]
+fn an_update_cut_short_is_undone_by_the_next_command_and_loses_nothing() {
+    let r = rig();
+    let before = r.vanilla();
+    let v1 = r.pack(&[
+        ("Data/Mod.esp", b"esp"),
+        ("Data/SKSE/Plugins/a.ini", b"a1"),
+        ("Data/SKSE/Plugins/b.ini", b"b1"),
+        ("Data/textures/dropped.dds", b"dropped"),
+    ]);
+    r.enable(&v1);
+    r.put("Data/SKSE/Plugins/b.ini", b"b mine");
+    r.put("Data/SKSE/Plugins/made.ini", b"by the game");
+    let v2 = r.pack(&[
+        ("Data/Mod.esp", b"esp 2"),
+        ("Data/SKSE/Plugins/a.ini", b"a2"),
+        ("Data/SKSE/Plugins/b.ini", b"b1"),
+        ("Data/textures/zz last.dds", b"last"),
+    ]);
+    let plan = r.plan(&v2);
+    // The last file's source goes missing: the update stops after the others.
+    fs::remove_file(r.store.object(&v2.files[3].hash)).unwrap();
+    assert!(deploy::load(&r.game, &plan, "Big").is_err());
+    assert_eq!(r.read("Data/SKSE/Plugins/a.ini"), b"a2", "it got that far");
+    assert_eq!(r.game.state(), deploy::State::Interrupted);
+
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+    r.pack(&[("Data/textures/zz last.dds", b"last")]);
+    r.enable(&v2);
+    assert_eq!(r.read("Data/SKSE/Plugins/b.ini"), b"b mine");
+    assert_eq!(r.read("Data/SKSE/Plugins/made.ini"), b"by the game");
+    assert_eq!(r.read("Data/SKSE/Plugins/a.ini"), b"a2");
+    assert_eq!(r.read("Data/textures/zz last.dds"), b"last");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn a_journal_from_before_v0_11_still_updates_and_unloads() {
+    let r = rig();
+    let before = r.vanilla();
+    let v1 = r.pack(&[("Data/Mod.esp", b"esp"), ("Data/SKSE/Plugins/b.ini", b"b1")]);
+    r.enable(&v1);
+    // Written again the way v0.10 wrote it: the bare list, no hashes, no backup names.
+    let path = r.game.root.join(".skyrim-mod-sync/journal.json");
+    let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut ops = j["ops"].take();
+    for op in ops.as_array_mut().unwrap() {
+        let op = op.as_object_mut().unwrap();
+        op.remove("hash");
+        op.remove("backup");
+    }
+    fs::write(&path, serde_json::to_vec(&ops).unwrap()).unwrap();
+    r.put("Data/SKSE/Plugins/b.ini", b"b mine");
+    let v2 = r.pack(&[
+        ("Data/Mod.esp", b"esp 2"),
+        ("Data/SKSE/Plugins/b.ini", b"b1"),
+    ]);
+    let (plan, _) = r.enable(&v2);
+    assert!(plan.update.is_some());
+    assert_eq!(r.read("Data/Mod.esp"), b"esp 2");
+    assert_eq!(r.read("Data/SKSE/Plugins/b.ini"), b"b mine");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before);
+    r.enable(&v2);
+    assert_eq!(r.read("Data/SKSE/Plugins/b.ini"), b"b mine");
 }

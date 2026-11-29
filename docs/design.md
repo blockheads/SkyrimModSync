@@ -32,6 +32,9 @@ Decisions (2026-11-25):
   offer at its terminal. Anyone with the pack code may offer; only a yes writes anything.
 - **Self-update** (v0.10): the newest GitHub release, checked at every start (v0.10.1; once a day before); asked first; the binary is
   checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside).
+- **The player's settings outlive the pack** (v0.11, for a 175,000-file pack kept on for months): config
+  files the pack placed follow dpkg's conffile rule; `Data/` files the game makes while the pack is on
+  stay, and leave and come back with it; the same pack enabled again while on is updated in place.
 - **Simple and fast** (v0.5): one hash (BLAKE3, parallel), no signing layer (iroh authenticates the host), the host
   serves files from where they are.
 
@@ -108,8 +111,34 @@ any failure / no key → those files from the host
 one walk of the game folder (folded path → real casing)
 plan: Dir, Aside (friend's Data/ files not in the pack), Place (hardlink; config copied;
       SKSE's loader in SkyrimSELauncher.exe), User (Plugins.txt, loadorder.txt, INIs merged)
-journal.json written once → carried out → `loaded` marker
-disable: journal backwards, each step tolerant of one that never ran; interrupted = undone first
+      Same (the game has the pack's file already: the friend's), Keep (kept files back, below)
+journal.json {pack, ops} written once → carried out → `loaded` marker (v0.10 journals: a bare op list,
+      read as is; a place's hash comes from its source, a store object's name)
+disable: kept first (below), then the journal backwards, each step tolerant of one that never ran;
+      interrupted = undone first; .skyrim-mod-sync/ goes except kept/
+the hash cache learns what a load linked in (path, size, mtime), so an update reads none of it again
+```
+
+What the player and the game made (v0.11), kept under `.skyrim-mod-sync/kept/<blake3(pack name)>/`:
+
+```
+config (COPY extensions): sms placed P (Place.hash), disk D, new pack N
+  D = P (or any hash sms placed there)          → N
+  D ≠ P, N = P                                  → D stays
+  D ≠ P, N ≠ P, D ≠ N                           → D stays, N beside it as <name>.sms-new, reported
+                                                  (kept_yours) once; P := N
+  other files always N
+game-made: at first enable every Data/ file the pack doesn't name is the friend's → Aside. With the pack
+  on, Data/ files nobody placed or set aside can only be the game's (or the player's while playing):
+  disable moves them, and changed configs, to kept/ (a set-aside path only once its own file is in
+  the backup, so a cut-short enable keeps nothing of the friend's); empty folders they leave go
+enable of the same pack: kept game files → Keep; kept configs → the rule above with P from kept.json;
+  a kept file the pack now ships: config → conflict, other → the pack's; kept/ removed once loaded
+update in place (enable, same pack name, loaded): plan = only differences, steps
+  Remove (dropped; a changed config in Data/ stays as the game's), Restore / Backup (the friend's
+  own root file back / out of the way), Dir, Place (changed, new), User (only if the text changed)
+  journal = old ops + new ops, `loaded` removed → steps → journal = the new compacted ops, `loaded`
+  a crash = an interrupted load: the next command undoes all of it (kept as above), then a full enable
 ```
 
 Measured on v0.5 (this machine, 22 GB clean game, page cache smaller than the data): a cold publish read 10-17 s
@@ -125,6 +154,7 @@ files they already have.
 ## Not yet tested
 
 Windows gameplay, Steam's Play starting SKSE through the launcher slot, a real Nexus Premium download, the window
-on Windows (double-click detection, closing the console). Tested in v0.7: the double-click flow on a fake game, P2P
+on Windows (double-click detection, closing the console), keep/update in place (v0.11) on a real large pack
+or on Windows (tested on fake games on Linux only). Tested in v0.7: the double-click flow on a fake game, P2P
 through iroh's public relays (same machine), the real gist upload; in v0.8 the window on Linux (X11, fake game:
 check, enable, disable).
