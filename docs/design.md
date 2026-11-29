@@ -102,6 +102,13 @@ Runtime Swapper: its manifest's SHA-256s say whether the game is swapped (a sess
   (--allow-swapped). Its root files are ordinary archive members (no SkyrimSE*.exe among them)
 ```
 
+Measured 2026-11-29 (Gate to Sovngarde + 2 add-ons, 188,834 files / 128 GB, 2,208 archives / 66 GB, SSD, 28
+cores): cold run 9 m 47 s (archives 337 s at 200 MB/s with 10 threads, game hashing 239 s, matching 7 s),
+peak 7.0 GB RSS; warm run 11-18 s, 0.47 GB. 175,408 files (175,212 matched, 177 base, 1 host), 2,094
+archives, pack.json 92 MB, published.json 115 MB. The host's own sync of it (members out of the archives, 6
+at a time) 497 s for 102 GB; enable 3.3 s, plan 1.3 s, journal 55 MB, 188,590 ops; every pack path then held
+the pack's bytes, identical to Vortex's except the 18 files the review names.
+
 ## 3. Transfer (`peer.rs`)
 
 ```
@@ -179,7 +186,7 @@ files they already have.
 
 ## Not yet tested
 
-Windows gameplay, Steam's Play starting SKSE through the launcher slot, a real Nexus Premium download, the window
+Playing a converted pack, a friend syncing one from Nexus or `sms host --published` serving it, Windows gameplay, Steam's Play starting SKSE through the launcher slot, a real Nexus Premium download, the window
 on Windows (double-click detection, closing the console), keep/update in place (v0.11) on a real large pack
 or on Windows (tested on fake games on Linux only). Tested in v0.7: the double-click flow on a fake game, P2P
 through iroh's public relays (same machine), the real gist upload; in v0.8 the window on Linux (X11, fake game:
