@@ -138,7 +138,8 @@ pub fn index(downloads: &Path, work: &Path, threads: usize) -> Result<Vec<Indexe
     };
     let todo: Vec<&(String, PathBuf, u64)> = all
         .iter()
-        .filter(|(n, p, _)| cached(n, p).is_none())
+        // One that failed is read again (a newer sms may read it).
+        .filter(|(n, p, _)| cached(n, p).is_none_or(|i| i.error.is_some()))
         .collect();
     let bytes: u64 = todo.iter().map(|t| t.2).sum();
     if !todo.is_empty() {
@@ -318,7 +319,7 @@ pub fn ini_changes(before: &Path, now: &Path) -> Result<(pack::Ini, Vec<String>)
 fn personal(file: &str, section: &str, key: &str) -> bool {
     let (s, k) = (fold(section), fold(key));
     ini::personal(file, section)
-        || ["audio", "bethesda.net", "creationsmenu"].contains(&s.as_str())
+        || ["audiomenu", "bethesda.net", "creationsmenu"].contains(&s.as_str())
         || [
             "bfreebiesseen",
             "bupsellowned",
@@ -597,7 +598,7 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
             }
         }
     }
-    let primary: HashMap<&str, u32> = votes
+    let mut primary: HashMap<&str, u32> = votes
         .iter()
         .filter_map(|(source, v)| {
             let best = v.iter().max_by(|x, y| {
@@ -619,6 +620,20 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
         })
         .collect();
     let sources: BTreeSet<&str> = manifest.values().map(String::as_str).collect();
+    // A mod none of whose files match (all edited): the archive named like its folder, if any.
+    let by_stem: HashMap<String, u32> = indexed
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| i.error.is_none())
+        .map(|(a, i)| (stem(&i.name), a as u32))
+        .collect();
+    for s in &sources {
+        if !primary.contains_key(s) {
+            if let Some(a) = by_stem.get(&fold(s)) {
+                primary.insert(s, *a);
+            }
+        }
+    }
     report.mods_without_archive = sources
         .iter()
         .filter(|s| !primary.contains_key(*s))

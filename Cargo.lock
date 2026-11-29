@@ -4379,6 +4379,7 @@ dependencies = [
  "flate2",
  "getrandom 0.3.4",
  "iroh",
+ "lzma-rust2",
  "md-5",
  "rayon",
  "reqwest 0.12.28",

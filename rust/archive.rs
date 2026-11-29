@@ -51,6 +51,24 @@ fn rar_error(path: &Path, e: unrar::error::UnrarError) -> Error {
 /// streaming reader).
 const RAR_IN_MEMORY: u64 = 256 << 20;
 
+/// A zip member stored with LZMA (method 14; FSMP ships so): a 4-byte version/size header, the 5
+/// property bytes, then raw LZMA, decoded by the 7z reader's LZMA (the zip crate's misreads some).
+fn zip_lzma<R: Read>(raw: R, size: u64) -> Result<impl Read> {
+    let mut raw = raw;
+    let mut head = [0u8; 9];
+    raw.read_exact(&mut head)?;
+    if u16::from_le_bytes([head[2], head[3]]) != 5 {
+        return Err(Error::new(
+            "invalid_archive",
+            "Unexpected LZMA header in a zip.",
+        ));
+    }
+    let dict = u32::from_le_bytes([head[5], head[6], head[7], head[8]]);
+    Ok(lzma_rust2::LzmaReader::new_with_props(
+        raw, size, head[4], dict, None,
+    )?)
+}
+
 /// Calls `each` with every file member and a reader over its bytes, in archive order.
 fn walk(path: &Path, mut each: impl FnMut(&str, u64, &mut dyn Read) -> Result<()>) -> Result<()> {
     match kind(path)? {
@@ -58,6 +76,15 @@ fn walk(path: &Path, mut each: impl FnMut(&str, u64, &mut dyn Read) -> Result<()
             let mut z = zip::ZipArchive::new(File::open(path)?)?;
             for i in 0..z.len() {
                 crate::check_cancel()?;
+                if z.by_index_raw(i)?.compression() == zip::CompressionMethod::LZMA {
+                    let mut raw = z.by_index_raw(i)?;
+                    if raw.is_dir() {
+                        continue;
+                    }
+                    let (name, size) = (normal(raw.name()), raw.size());
+                    each(&name, size, &mut zip_lzma(&mut raw, size)?)?;
+                    continue;
+                }
                 let mut f = z.by_index(i)?;
                 if f.is_dir() {
                     continue;
@@ -225,6 +252,24 @@ mod tests {
             .unwrap();
             assert_eq!(blake3::hash(&got).to_hex().to_string(), pick.hash);
         }
+    }
+    #[test]
+    fn lists_and_extracts_lzma_zip_members() {
+        // Python's zipfile, ZIP_LZMA: A.esp ("plugin" x1000), textures/t.dds ("texture")
+        let z = Path::new(env!("CARGO_MANIFEST_DIR")).join("rust/testdata/lzma.zip");
+        let m = members(&z).unwrap();
+        let a = m.iter().find(|m| m.name == "A.esp").unwrap();
+        assert_eq!(
+            a.hash,
+            blake3::hash(&b"plugin".repeat(1000)).to_hex().to_string()
+        );
+        let mut got = vec![];
+        extract(&z, &["textures/T.dds".to_owned()].into(), |_, r| {
+            r.read_to_end(&mut got)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, b"texture");
     }
     #[test]
     fn lists_and_extracts_a_solid_rar() {

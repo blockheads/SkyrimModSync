@@ -1364,6 +1364,12 @@ fn vortex_world() -> Vortex {
     fs::write(downloads.join("ModA-100-1-0-1700000000.zip"), &mod_a).unwrap();
     fs::write(downloads.join("Other-200-1-0.zip"), &other).unwrap();
     fs::write(downloads.join("NoIds-300-1.zip"), &no_ids).unwrap();
+    // Edited: its only file was changed after install; its archive is known by its name alone.
+    fs::write(
+        downloads.join("Edited-500-1.zip"),
+        zip(&[("Edited.ini", b"x=1")]),
+    )
+    .unwrap();
     fs::write(
         downloads.join("Broken-400-1.zip"),
         b"PK\x03\x04 not really a zip",
@@ -1393,6 +1399,7 @@ fn vortex_world() -> Vortex {
     write(&g, "Data/Other.esp", b"other");
     write(&g, "Data/NoIds.esp", b"no-ids");
     write(&g, "Data/meshes/lost.nif", b"in no archive");
+    write(&g, "Data/Edited.ini", b"x=2");
     write(&g, "Data/__folder_managed_by_vortex", b"");
     write(&g, "Data/SKSE/Plugins/cache.bin", b"generated");
     write(&g, "Data/ShaderCache/x.bin", b"generated");
@@ -1411,6 +1418,7 @@ fn vortex_world() -> Vortex {
             ("Other.esp", "Other mod 200 1.0 tag"),
             ("NoIds.esp", "NoIds-300-1"),
             ("meshes\\lost.nif", "ModA-100-1-0-1700000000"),
+            ("Edited.ini", "Edited-500-1"),
         ]),
     );
     write(
@@ -1440,12 +1448,12 @@ fn vortex_world() -> Vortex {
     write(
         &root,
         "before/SkyrimPrefs.ini",
-        b"[Display]\niSize W=1920\n[Grass]\nfGrassFadeRange=3000\n[Audio]\nfVal0=1.0\n",
+        b"[Display]\niSize W=1920\n[Grass]\nfGrassFadeRange=3000\n[AudioMenu]\nfVal0=1.0\n",
     );
     write(
         &root,
         "docs/SkyrimPrefs.ini",
-        b"[Display]\niSize W=2560\n[Grass]\nfGrassFadeRange=6144\n[Audio]\nfVal0=0.3\n[Bethesda.net]\nuPersistentUuidData0=123\n",
+        b"[Display]\niSize W=2560\n[Grass]\nfGrassFadeRange=6144\n[AudioMenu]\nfVal0=0.3\n[Bethesda.net]\nuPersistentUuidData0=123\n",
     );
     write(
         &root,
@@ -1517,6 +1525,13 @@ fn vortex_files_match_archive_members_by_content_and_the_rest_is_reviewed() {
         archive_of("Data/textures/a.dds").1,
         "00 Core/textures/a.dds"
     );
+    let edited = report
+        .differs
+        .iter()
+        .find(|r| r.path == "Data/Edited.ini")
+        .unwrap();
+    assert_eq!(edited.outcome, "archive_version");
+    assert_eq!(entry("Data/Edited.ini").unwrap().hash, hash_of(b"x=1"));
     // Deployed, in no archive at all: reviewed, not shipped.
     let lost = report
         .differs
@@ -1528,7 +1543,10 @@ fn vortex_files_match_archive_members_by_content_and_the_rest_is_reviewed() {
     // No Nexus ids: the host sends it (from the archive), and the review names the archive.
     assert_eq!(entry("Data/NoIds.esp").unwrap().from, From::Host);
     assert!(published.members.contains_key(&hash_of(b"no-ids")));
-    assert_eq!(report.archives_without_ids[0]["archive"], "NoIds-300-1.zip");
+    assert!(report
+        .archives_without_ids
+        .iter()
+        .any(|a| a["archive"] == "NoIds-300-1.zip"));
     assert_eq!(report.unreadable_archives[0]["archive"], "Broken-400-1.zip");
     // Host-listed: from the host's own file. A pattern naming nothing is reported.
     assert_eq!(entry("d3dcompiler_47.dll").unwrap().from, From::Host);
