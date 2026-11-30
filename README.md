@@ -76,6 +76,11 @@ Nexus can't, until Ctrl-C. The code stays the same when you change the list and 
 
 Without Nexus Premium, `sms host` lists the archives to save by hand into `downloads/` next to the list.
 
+While a friend gets files from you, `sms host` shows how much, how fast and by which route. Where the two
+routers will not connect directly the files go through a public relay server, which is far slower (around
+0.1 MB/s). To avoid that, run `sms host --port 47123` (any free UDP port) and forward that UDP port to
+your computer on your router.
+
 A setup Vortex already installed (a Nexus collection, say) converts without a list: each file in the game
 folder is matched by content to a member of the archives Vortex downloaded.
 

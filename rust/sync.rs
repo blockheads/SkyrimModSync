@@ -344,7 +344,7 @@ pub fn sync(
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((a, _)) = jobs.get(i) else { return };
                 if done
-                    .send((i, download_archive(a, store, net, meter)))
+                    .send((i, download_with_retries(a, store, net, meter)))
                     .is_err()
                 {
                     return;
@@ -385,6 +385,9 @@ pub fn sync(
             }
         }
     }
+    // What Nexus (or a link) would not give comes from the host: the archive whole where that is
+    // about as small as the files wanted from it, else those files one by one.
+    let mut whole: Vec<usize> = vec![];
     for (i, (a, es)) in jobs.iter().enumerate() {
         if ok[i] {
             continue;
@@ -398,15 +401,88 @@ pub fn sync(
             json!({"archive": a.name, "why": message}),
         );
         failed.push(a.name.clone());
-        from_host.extend(es.iter().copied());
+        let needed: u64 = es.iter().map(|e| e.size).sum();
+        // (A megabyte more is still better than a request for each small file.)
+        if a.size <= needed.saturating_add(needed / 2).saturating_add(1 << 20) {
+            whole.push(i);
+        } else {
+            from_host.extend(es.iter().copied());
+        }
     }
     if let Some(m) = &meter {
         m.finish();
     }
-    let wanted: BTreeSet<(String, u64)> =
-        from_host.iter().map(|e| (e.hash.clone(), e.size)).collect();
+    let mut host_bytes = 0;
+    if !whole.is_empty() {
+        let wants: Vec<peer::Want> = whole
+            .iter()
+            .map(|&i| peer::Want {
+                hash: jobs[i].0.hash.clone(),
+                size: jobs[i].0.size,
+                dest: store.downloads().join(&jobs[i].0.hash),
+                compress: false,
+            })
+            .collect();
+        std::fs::create_dir_all(store.downloads())?;
+        let lacking = peer::fetch(&pack.host, direct, &wants, true)?;
+        for &i in &whole {
+            let (a, es) = &jobs[i];
+            let path = store.downloads().join(&a.hash);
+            // An older host has no whole archives, and one that does not unpack is no use.
+            if !lacking.contains(&a.hash) && unpack_archive(&path, es, store).is_ok() {
+                host_bytes += a.size;
+            } else {
+                from_host.extend(es.iter().copied());
+            }
+        }
+    }
+    // Downgraded game files as patches, where this game has the version the patch starts from.
+    let mut patched: Vec<(&Entry, &crate::pack::Patch, PathBuf)> = vec![];
+    for e in &from_host {
+        let Some(patch) = pack.patches.iter().find(|p| p.file == e.hash) else {
+            continue;
+        };
+        let Some(own) = game_file(&game.root, &e.path) else {
+            continue;
+        };
+        if cache.one(&own).is_ok_and(|(_, h)| h == patch.base) {
+            patched.push((e, patch, own));
+        }
+    }
+    if !patched.is_empty() {
+        let wants: Vec<peer::Want> = patched
+            .iter()
+            .map(|(_, p, _)| peer::Want {
+                hash: p.hash.clone(),
+                size: p.size,
+                dest: store.object(&p.hash),
+                compress: false,
+            })
+            .collect();
+        let lacking = peer::fetch(&pack.host, direct, &wants, true)?;
+        crate::say(
+            "patching",
+            "Making the host's version of your game files from yours...",
+            json!({"files": patched.len()}),
+        );
+        for (e, p, own) in &patched {
+            if lacking.contains(&p.hash) {
+                continue;
+            }
+            let made = crate::patch::apply(own, &store.object(&p.hash), |r| store.put(r, &e.hash));
+            let _ = std::fs::remove_file(store.object(&p.hash));
+            if made.is_ok() {
+                host_bytes += p.size;
+            }
+        }
+    }
+    let wanted: BTreeSet<(String, u64)> = from_host
+        .iter()
+        .filter(|e| !store.has(&e.hash, e.size))
+        .map(|e| (e.hash.clone(), e.size))
+        .collect();
     let wanted: Vec<(String, u64)> = wanted.into_iter().collect();
-    let host_bytes: u64 = wanted.iter().map(|w| w.1).sum();
+    host_bytes += wanted.iter().map(|w| w.1).sum::<u64>();
     peer::fetch_files(&pack.host, direct, store, &wanted)?;
     store.set_pack(pack)?;
     Ok(json!({
@@ -464,6 +540,42 @@ impl Drop for Pass<'_> {
     fn drop(&mut self) {
         *self.0.running.lock().unwrap() -= 1;
         self.0.room.notify_all();
+    }
+}
+
+/// A game file by its pack path, each part matched without case.
+fn game_file(root: &Path, rel: &str) -> Option<PathBuf> {
+    let mut at = root.to_owned();
+    for part in rel.split('/') {
+        at = files::find(&at, part)?;
+    }
+    at.is_file().then_some(at)
+}
+
+/// A download that fails on the way (the network, the server) is tried three times.
+fn download_with_retries(
+    a: &Archive,
+    store: &Store,
+    net: &Net,
+    meter: Option<&crate::Meter>,
+) -> Result<PathBuf> {
+    let mut tries = 0;
+    loop {
+        match download_archive(a, store, net, meter) {
+            Err(e) if tries < 2 && ["network_error", "io_error"].contains(&e.code.as_str()) => {
+                tries += 1;
+                crate::say(
+                    "download_retry",
+                    &format!("{}: {} Trying again...", a.name, e.message),
+                    json!({"archive": a.name, "why": e.message, "try": tries + 1}),
+                );
+                for _ in 0..tries * 15 {
+                    crate::check_cancel()?;
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                }
+            }
+            done => return done,
+        }
     }
 }
 

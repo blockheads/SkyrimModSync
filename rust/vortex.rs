@@ -383,6 +383,11 @@ pub struct Report {
     pub ini_shared: Vec<String>,
     pub ini_excluded: Vec<String>,
     pub runtime_swap: Value,
+    /// Downgraded game files a friend on the Steam version gets as a patch: how many, and the
+    /// patches' bytes against the files' own.
+    pub patches: usize,
+    pub patch_bytes: u64,
+    pub patched_bytes: u64,
     pub seconds: BTreeMap<String, f64>,
 }
 
@@ -469,6 +474,64 @@ fn downgraded(game: &Path, keep: &Path) -> Result<Option<(Value, Downgraded)>> {
             "note": "The pack carries these downgraded files; the swapper itself stays out.",
         }),
         copies,
+    )))
+}
+
+/// A patch from the game's own `rel` (the version Steam installs) to its downgraded copy `target`,
+/// made once in `dir` and kept; where the game holds the downgraded file just now (Skyrim is
+/// running), the patch kept from an earlier run. None where neither is to be had, the files are too
+/// large, or a patch would save under a fifth.
+fn patch_for(
+    game: &Path,
+    rel: &str,
+    target: &Path,
+    hash: &str,
+    size: u64,
+    dir: &Path,
+) -> Result<Option<(PathBuf, crate::pack::Patch)>> {
+    let (file, about) = (
+        dir.join(format!("{hash}.zst")),
+        dir.join(format!("{hash}.json")),
+    );
+    let kept = || -> Option<String> {
+        let v: Value = files::read_json(&about).ok()?;
+        file.is_file()
+            .then(|| v["base"].as_str().map(str::to_owned))?
+    };
+    let own = find_path(game, rel).filter(|p| p.is_file());
+    let own = match own {
+        Some(p) => Some((crate::hash::file(&p)?, p)),
+        None => None,
+    };
+    let base = match own {
+        Some(((n, base), p)) if base != hash => {
+            if n > crate::patch::LARGEST || size > crate::patch::LARGEST {
+                return Ok(None);
+            }
+            if kept().as_deref() != Some(base.as_str()) {
+                std::fs::create_dir_all(dir)?;
+                crate::patch::make(&p, target, &file)?;
+                files::write_atomic(&about, json!({"base": base}).to_string().as_bytes())?;
+            }
+            base
+        }
+        _ => match kept() {
+            Some(base) => base,
+            None => return Ok(None),
+        },
+    };
+    let (n, patch) = crate::hash::file(&file)?;
+    if n.saturating_mul(5) > size.saturating_mul(4) {
+        return Ok(None);
+    }
+    Ok(Some((
+        file,
+        crate::pack::Patch {
+            file: hash.to_owned(),
+            base,
+            hash: patch,
+            size: n,
+        },
     )))
 }
 
@@ -687,6 +750,7 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
     // Each file to its source.
     let mut chosen: Vec<Entry> = vec![];
     let mut local: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut patches: Vec<crate::pack::Patch> = vec![];
     let mut members: BTreeMap<String, (PathBuf, String)> = BTreeMap::new();
     let mut used: BTreeMap<u32, usize> = BTreeMap::new();
     let mut take =
@@ -718,6 +782,20 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
         match kind {
             Kind::Base => {
                 if rules::host_sends(&rel) {
+                    // A downgraded file: also as a patch from the version Steam installs, which
+                    // is what the game folder holds while Skyrim is not running.
+                    let kept = runtime.as_ref().is_some_and(|r| r.contains_key(&folded));
+                    if let Some(p) = kept
+                        .then(|| patch_for(&game, &rel, &path, &h, size, &host.dir.join("patches")))
+                        .transpose()?
+                        .flatten()
+                    {
+                        report.patches += 1;
+                        report.patch_bytes += p.1.size;
+                        report.patched_bytes += size;
+                        local.insert(p.1.hash.clone(), p.0);
+                        patches.push(p.1);
+                    }
                     local.insert(h.clone(), path);
                 }
                 report.base += 1;
@@ -818,11 +896,15 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
     for (a, n) in &used {
         let i = &indexed[*a as usize];
         match origin_of(*a as usize) {
-            Some(origin) => archives.push(Archive {
-                hash: i.hash.clone(),
-                size: i.size,
-                name: i.name.clone(),
-                origin: origin.clone(),
+            Some(origin) => archives.push({
+                // The archive itself too: a friend it fails to download for gets it whole.
+                local.insert(i.hash.clone(), opts.downloads.join(&i.name));
+                Archive {
+                    hash: i.hash.clone(),
+                    size: i.size,
+                    name: i.name.clone(),
+                    origin: origin.clone(),
+                }
             }),
             None => report
                 .archives_without_ids
@@ -928,6 +1010,7 @@ pub fn convert(opts: &Options, host: &Host) -> Result<(Published, Report)> {
         archives,
         files: chosen,
         reports: vec![],
+        patches,
     };
     pack.validate()?;
     let wanted: HashSet<&str> = pack.files.iter().map(|e| e.hash.as_str()).collect();

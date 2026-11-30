@@ -102,7 +102,11 @@ impl Net {
                 None if at > 0 => request = request.header("Range", format!("bytes={at}-")),
                 None => {}
             }
+            let asked = std::time::Instant::now();
             let response = request.send()?;
+            if piece.is_some() {
+                self.throttle.answered(asked.elapsed());
+            }
             if response.status().as_u16() == 416 {
                 break; // asked past the end: the file is all here
             }

@@ -134,6 +134,10 @@ enum Command {
         /// Listen on this address without relays (local tests).
         #[arg(long, hide = true)]
         bind: Option<SocketAddr>,
+        /// Listen on this UDP port: forward it on your router and friends connect directly
+        /// even where their router would not (without it, such friends get a slow relay).
+        #[arg(long)]
+        port: Option<u16>,
         #[command(subcommand)]
         command: Option<HostCommand>,
     },
@@ -907,6 +911,7 @@ fn host(
     no_upload: bool,
     keep_published: bool,
     bind: Option<SocketAddr>,
+    port: Option<u16>,
     json_mode: bool,
 ) -> Result<Value> {
     let interactive = !json_mode;
@@ -966,6 +971,7 @@ fn host(
         own,
         Some(inbox(&list, interactive)?),
         bind,
+        port,
         |peer_code| {
             if json_mode {
                 println!(
@@ -1146,8 +1152,9 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             no_upload,
             published,
             bind,
+            port,
             command: None,
-        } => host(list, output, no_upload, published, bind, json_mode),
+        } => host(list, output, no_upload, published, bind, port, json_mode),
     }
 }
 
@@ -1287,8 +1294,11 @@ fn vortex_text(r: &Value) -> String {
         names(&v["ini_excluded"]),
     );
     out.push_str(&format!(
-        "\nRuntime Swapper: {}\nSeconds: {}\nThe whole review: {}\n",
+        "\nRuntime Swapper: {}\nPatches for friends on the installed game version: {} ({} of game files as {})\nSeconds: {}\nThe whole review: {}\n",
         v["runtime_swap"],
+        v["patches"],
+        size(v["patched_bytes"].as_u64().unwrap_or(0)),
+        size(v["patch_bytes"].as_u64().unwrap_or(0)),
         v["seconds"],
         r["review_file"].as_str().unwrap_or("")
     ));

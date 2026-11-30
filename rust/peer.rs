@@ -11,7 +11,7 @@ use crate::{
     Error, Result,
 };
 use iroh::{
-    endpoint::{presets, Connection, RelayMode},
+    endpoint::{presets, BindOpts, Connection, RelayMode},
     protocol::{AcceptError, ProtocolHandler, Router},
     Endpoint, EndpointAddr, EndpointId, SecretKey,
 };
@@ -26,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
 const ALPN: &[u8] = b"sms/5";
 const STREAMS: usize = 8;
@@ -72,6 +72,33 @@ impl Published {
         }
         Ok(Some(done))
     }
+
+    /// A file compressed (once, kept beside the extracted ones); None where that saves under a
+    /// tenth or the file is not published.
+    pub fn compressed(&self, hash: &str) -> Result<Option<PathBuf>> {
+        let Some(path) = self.file(hash)? else {
+            return Ok(None);
+        };
+        let (packed, not_worth) = (
+            self.extracted.join(format!("{hash}.zst")),
+            self.extracted.join(format!("{hash}.raw")),
+        );
+        if packed.is_file() {
+            return Ok(Some(packed));
+        }
+        if not_worth.is_file() {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&self.extracted)?;
+        let temp = tempfile::NamedTempFile::new_in(&self.extracted)?;
+        let size = crate::patch::compress(&path, temp.path())?;
+        if size.saturating_mul(10) > std::fs::metadata(&path)?.len().saturating_mul(9) {
+            std::fs::write(&not_worth, b"")?;
+            return Ok(None);
+        }
+        temp.persist(&packed).map_err(|e| Error::from(e.error))?;
+        Ok(Some(packed))
+    }
 }
 
 fn failure(e: impl std::fmt::Display) -> Error {
@@ -100,6 +127,16 @@ pub fn secret(path: &Path) -> Result<SecretKey> {
     #[cfg(unix)]
     std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
     Ok(SecretKey::from_bytes(&key))
+}
+
+/// How a connection reaches the other side now: `direct`, `relay` (through a public relay server,
+/// far slower: neither router let the other in), or `none` while it is still being worked out.
+fn route(conn: &Connection) -> &'static str {
+    match conn.paths().iter().find(|p| p.is_selected()) {
+        Some(p) if p.is_relay() => "relay",
+        Some(_) => "direct",
+        None => "none",
+    }
 }
 
 /// What one friend's connection took.
@@ -189,10 +226,55 @@ impl Handler {
                                 serde_json::json!({}),
                             );
                         }
-                        let n = tokio::io::copy(&mut file, &mut send).await?;
-                        sent.bytes.fetch_add(n, Ordering::Relaxed);
+                        // Counted as it goes: the host sees the speed a friend gets.
+                        let mut buf = vec![0u8; 256 << 10];
+                        loop {
+                            let n = file.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            send.write_all(&buf[..n]).await.map_err(failure)?;
+                            sent.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
                     }
                     None => send.write_all(b"0").await.map_err(failure)?,
+                }
+            }
+            // The same file compressed, where that is worth it: `1`, the compressed size (8 bytes,
+            // little-endian), then its bytes from the offset; `2` where it is not (ask for `file`).
+            (Some("zfile"), Some(hash), Some(offset)) => {
+                let (me, hash) = (self.clone(), hash.to_owned());
+                let packed = tokio::task::spawn_blocking(move || me.0 .1.compressed(&hash))
+                    .await
+                    .map_err(failure)??;
+                match packed {
+                    Some(path) => {
+                        let mut file = tokio::fs::File::open(path).await?;
+                        let total = file.metadata().await?.len();
+                        file.seek(std::io::SeekFrom::Start(offset.min(total)))
+                            .await?;
+                        send.write_all(b"1").await.map_err(failure)?;
+                        send.write_all(&total.to_le_bytes())
+                            .await
+                            .map_err(failure)?;
+                        if sent.files.fetch_add(1, Ordering::Relaxed) == 0 {
+                            crate::say(
+                                "sending",
+                                "A friend is getting files from you...",
+                                serde_json::json!({}),
+                            );
+                        }
+                        let mut buf = vec![0u8; 256 << 10];
+                        loop {
+                            let n = file.read(&mut buf).await?;
+                            if n == 0 {
+                                break;
+                            }
+                            send.write_all(&buf[..n]).await.map_err(failure)?;
+                            sent.bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                    }
+                    None => send.write_all(b"2").await.map_err(failure)?,
                 }
             }
             _ => return Err(Error::new("bad_request", "Unknown request.")),
@@ -343,11 +425,48 @@ impl ProtocolHandler for Handler {
         let sent = Arc::new(Sent::default());
         let accepted = Arc::new(Accepted::default());
         let mut streams = tokio::task::JoinSet::new();
+        // What a friend is getting, how fast and by which route, every few seconds while it moves.
+        let (watched, conn) = (sent.clone(), connection.clone());
+        let watch = tokio::spawn(async move {
+            let (mut before, mut said) = (0, "");
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                let (now, by) = (watched.bytes.load(Ordering::Relaxed), route(&conn));
+                if now == before {
+                    continue;
+                }
+                if by == "relay" && said != "relay" {
+                    crate::say(
+                        "route",
+                        "This friend reaches you through a relay server, which is slow: your routers would not connect directly. `sms host --port` with that UDP port forwarded on your router fixes it.",
+                        serde_json::json!({"route": by}),
+                    );
+                }
+                said = by;
+                let rate = (now - before) / 5;
+                crate::say(
+                    "sending_progress",
+                    &format!(
+                        "Sending to a friend: {} so far, {}/s ({})",
+                        crate::size(now),
+                        crate::size(rate),
+                        if by == "relay" {
+                            "through a relay"
+                        } else {
+                            "direct"
+                        }
+                    ),
+                    serde_json::json!({"bytes": now, "per_second": rate, "route": by}),
+                );
+                before = now;
+            }
+        });
         while let Ok((send, recv)) = connection.accept_bi().await {
             let (me, sent, accepted) = (self.clone(), sent.clone(), accepted.clone());
             streams.spawn(async move { me.answer(send, recv, &sent, &accepted).await });
         }
         while streams.join_next().await.is_some() {}
+        watch.abort();
         let files = sent.files.load(Ordering::Relaxed);
         if files > 0 {
             let bytes = sent.bytes.load(Ordering::Relaxed);
@@ -368,6 +487,7 @@ pub fn serve(
     published: Published,
     inbox: Option<Inbox>,
     bind: Option<SocketAddr>,
+    port: Option<u16>,
     ready: impl FnOnce(&str),
     stop: impl Fn() -> bool,
 ) -> Result<()> {
@@ -380,8 +500,26 @@ pub fn serve(
                 .relay_mode(RelayMode::Disabled)
                 .bind_addr(addr)
                 .map_err(failure)?;
+        } else if let Some(port) = port {
+            // A port that stays the same can be forwarded on the router: friends whose own router
+            // will not let the host in then still connect directly.
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr(SocketAddr::from(([0, 0, 0, 0], port)))
+                .map_err(failure)?
+                .bind_addr_with_opts(
+                    SocketAddr::from(([0u16; 8], port)),
+                    BindOpts::default().set_is_required(false),
+                )
+                .map_err(failure)?;
         }
-        let endpoint = builder.bind().await.map_err(failure)?;
+        let endpoint = builder.bind().await.map_err(|e| match port {
+            Some(port) => Error::new(
+                "port_in_use",
+                format!("Couldn't listen on UDP port {port} ({e}): pick another with --port."),
+            ),
+            None => failure(e),
+        })?;
         let id = endpoint.id().to_string();
         let router = Router::builder(endpoint)
             .accept(ALPN, Handler(Arc::new((pack, published, inbox)), gz))
@@ -405,6 +543,9 @@ async fn connect(code: &str, direct: Option<SocketAddr>) -> Result<(Endpoint, Co
     if let Some(a) = direct {
         builder = builder.relay_mode(RelayMode::Disabled);
         addr = addr.with_ip_addr(a);
+    } else if std::env::var_os("SMS_RELAY_ONLY").is_some() {
+        // For measuring the worst case: no direct route is tried.
+        builder = builder.clear_ip_transports();
     }
     let endpoint = builder.bind().await.map_err(failure)?;
     let conn = tokio::time::timeout(Duration::from_secs(30), endpoint.connect(addr, ALPN))
@@ -447,6 +588,17 @@ pub fn fetch_pack(code: &str, direct: Option<SocketAddr>) -> Result<Pack> {
     })
 }
 
+/// One file wanted from the host.
+#[derive(Clone, Debug)]
+pub struct Want {
+    pub hash: String,
+    pub size: u64,
+    /// Where it goes once whole and checked.
+    pub dest: PathBuf,
+    /// Ask for it compressed (not what is compressed already: archives, patches).
+    pub compress: bool,
+}
+
 /// Fetches files (hash, size) from the host into the store, several at once; a cut file resumes.
 pub fn fetch_files(
     code: &str,
@@ -454,10 +606,31 @@ pub fn fetch_files(
     store: &Store,
     wanted: &[(String, u64)],
 ) -> Result<()> {
+    let wants: Vec<Want> = wanted
+        .iter()
+        .map(|(hash, size)| Want {
+            hash: hash.clone(),
+            size: *size,
+            dest: store.object(hash),
+            compress: true,
+        })
+        .collect();
+    fetch(code, direct, &wants, false).map(|_| ())
+}
+
+/// Fetches `wanted` from the host, small ones first, several at once; a cut file resumes. With
+/// `optional`, what the host does not have (an older host: patches, whole archives) is left out and
+/// its hashes returned; without, that is an error.
+pub fn fetch(
+    code: &str,
+    direct: Option<SocketAddr>,
+    wanted: &[Want],
+    optional: bool,
+) -> Result<Vec<String>> {
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(vec![]);
     }
-    let total: u64 = wanted.iter().map(|w| w.1).sum();
+    let total: u64 = wanted.iter().map(|w| w.size).sum();
     crate::say(
         "from_host",
         &format!(
@@ -469,74 +642,82 @@ pub fn fetch_files(
     );
     runtime()?.block_on(async {
         let (endpoint, conn) = connect(code, direct).await?;
+        // The route, once it is known and whenever it changes: a relay is many times slower.
+        let watched = conn.clone();
+        let watch = tokio::spawn(async move {
+            // Every connection starts on the relay and moves to a direct route within seconds if
+            // the routers allow one: the relay is only worth a line once it has stayed.
+            let (mut said, mut on_relay) = ("none", 0);
+            loop {
+                let by = route(&watched);
+                on_relay = if by == "relay" { on_relay + 1 } else { 0 };
+                if by != said && (by == "direct" || on_relay >= 5) {
+                    said = by;
+                    crate::say(
+                        "route",
+                        if by == "relay" {
+                            "Reaching the host through a relay server, which is slow: your routers would not connect directly. The host can fix this with `sms host --port` and that port forwarded on their router."
+                        } else {
+                            "Connected to the host directly."
+                        },
+                        serde_json::json!({"route": by}),
+                    );
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
         let meter = Arc::new(crate::Meter::new("From the host", total));
         let gate = Arc::new(tokio::sync::Semaphore::new(STREAMS));
+        // Whether the host answers `zfile` (an older one does not).
+        let packs = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let mut jobs = tokio::task::JoinSet::new();
-        for (hash, size) in wanted.iter().cloned() {
-            let (conn, gate, meter) = (conn.clone(), gate.clone(), meter.clone());
-            let dest = store.object(&hash);
+        // Small files first: none waits behind a large one for a turn.
+        let mut order = wanted.to_vec();
+        order.sort_by_key(|w| w.size);
+        for want in order {
+            let (conn, gate, meter, packs) =
+                (conn.clone(), gate.clone(), meter.clone(), packs.clone());
             jobs.spawn(async move {
                 let _turn = gate.acquire().await;
-                fetch_one(&conn, &hash, size, &dest, &meter).await
+                let got = fetch_one(&conn, &want, &meter, &packs).await?;
+                Ok::<_, Error>((!got).then_some(want.hash))
             });
         }
         let mut result = Ok(());
+        let mut lacking = vec![];
         while let Some(done) = jobs.join_next().await {
-            if let Err(e) = done.map_err(failure).and_then(|r| r) {
-                result = Err(e);
+            match done.map_err(failure).and_then(|r| r) {
+                Ok(Some(hash)) if optional => lacking.push(hash),
+                Ok(Some(hash)) => {
+                    result = Err(Error::new(
+                        "host_missing_file",
+                        format!("The host no longer has {hash}: ask them to publish again."),
+                    ))
+                }
+                Ok(None) => {}
+                Err(e) => result = Err(e),
             }
         }
+        watch.abort();
         conn.close(0u32.into(), b"done");
         endpoint.close().await;
-        if result.is_ok() {
-            meter.finish();
-            crate::say(
-                "from_host_done",
-                &format!("Got {} files from the host.", wanted.len()),
-                serde_json::json!({"files": wanted.len()}),
-            );
-        }
-        result
+        result?;
+        meter.finish();
+        crate::say(
+            "from_host_done",
+            &format!("Got {} files from the host.", wanted.len() - lacking.len()),
+            serde_json::json!({"files": wanted.len() - lacking.len()}),
+        );
+        Ok(lacking)
     })
 }
 
-async fn fetch_one(
-    conn: &Connection,
-    hash: &str,
-    size: u64,
-    dest: &Path,
-    meter: &crate::Meter,
+/// A file's bytes as they arrive: under the speed limit, counted, stoppable.
+async fn receive(
+    recv: &mut iroh::endpoint::RecvStream,
+    out: &mut tokio::fs::File,
+    mut each: impl FnMut(&[u8]),
 ) -> Result<()> {
-    crate::check_cancel()?;
-    tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
-    let part = dest.with_extension("part");
-    let mut hasher = blake3::Hasher::new();
-    let have = match tokio::fs::read(&part).await {
-        Ok(bytes) if (bytes.len() as u64) < size => {
-            hasher.update(&bytes);
-            bytes.len() as u64
-        }
-        _ => 0,
-    };
-    meter.add(have);
-    let mut recv = ask(conn, &format!("file {hash} {have}")).await?;
-    let mut flag = [0u8];
-    recv.read_exact(&mut flag).await.map_err(failure)?;
-    if flag[0] != b'1' {
-        return Err(Error::new(
-            "host_missing_file",
-            format!("The host no longer has {hash}: ask them to publish again."),
-        ));
-    }
-    // Written from where the part ends (not append mode: Windows will not truncate through it).
-    let mut out = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&part)
-        .await?;
-    out.set_len(have).await?;
-    out.seek(std::io::SeekFrom::Start(have)).await?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
         let want = crate::throttle::chunk(buf.len());
@@ -546,14 +727,149 @@ async fn fetch_one(
             .map_err(failure)?
             .unwrap_or(0);
         if n == 0 {
-            break;
+            return Ok(());
         }
         crate::check_cancel()?;
-        hasher.update(&buf[..n]);
         out.write_all(&buf[..n]).await?;
-        meter.add(n as u64);
+        each(&buf[..n]);
         tokio::time::sleep(crate::throttle::delay(n)).await;
     }
+}
+
+/// A file left partly here, opened to go on from its end (not append mode: Windows will not
+/// truncate through it).
+async fn resume(part: &Path, have: u64) -> Result<tokio::fs::File> {
+    let mut out = tokio::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(part)
+        .await?;
+    out.set_len(have).await?;
+    out.seek(std::io::SeekFrom::Start(have)).await?;
+    Ok(out)
+}
+
+/// The file compressed, where the host offers that: true once it is in place.
+async fn fetch_packed(
+    conn: &Connection,
+    want: &Want,
+    meter: &crate::Meter,
+    packs: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    let part = want.dest.with_extension("zpart");
+    let have = tokio::fs::metadata(&part).await.map_or(0, |m| m.len());
+    let mut recv = ask(conn, &format!("zfile {} {have}", want.hash)).await?;
+    let mut flag = [0u8];
+    if recv.read_exact(&mut flag).await.is_err() {
+        // An older host cuts the stream at the unknown request.
+        packs.store(false, Ordering::Relaxed);
+        return Ok(false);
+    }
+    let mut total = [0u8; 8];
+    if flag[0] != b'1' || recv.read_exact(&mut total).await.is_err() {
+        let _ = tokio::fs::remove_file(&part).await;
+        return Ok(false);
+    }
+    let total = u64::from_le_bytes(total).max(1);
+    let have = have.min(total);
+    let mut out = resume(&part, have).await?;
+    // The meter counts the file's own bytes: each compressed byte stands for several.
+    let scale = want.size as f64 / total as f64;
+    let (mut got, mut counted) = (have, 0u64);
+    let mut count = |n: u64| {
+        got += n;
+        let now = ((got as f64 * scale) as u64).min(want.size);
+        meter.add(now - counted);
+        counted = now;
+    };
+    count(0);
+    receive(&mut recv, &mut out, |b| count(b.len() as u64)).await?;
+    out.sync_all().await?;
+    drop(out); // Windows will not rename or delete a file still open
+    if got != total {
+        return Err(failure("the transfer was cut"));
+    }
+    meter.add(want.size - counted);
+    let (from, dest, hash, size) = (
+        part.clone(),
+        want.dest.clone(),
+        want.hash.clone(),
+        want.size,
+    );
+    let whole = tokio::task::spawn_blocking(move || -> Result<bool> {
+        let temp = dest.with_extension("part");
+        let mut ok = false;
+        crate::patch::decompress(&from, |r| {
+            let mut w = crate::hash::Writer {
+                inner: std::fs::File::create(&temp)?,
+                hasher: blake3::Hasher::new(),
+            };
+            std::io::copy(r, &mut w)?;
+            ok = w.hasher.count() == size && w.hasher.finalize().to_hex().as_str() == hash;
+            w.inner.sync_all()?;
+            Ok(())
+        })?;
+        if ok {
+            std::fs::rename(&temp, &dest)?;
+        } else {
+            let _ = std::fs::remove_file(&temp);
+        }
+        let _ = std::fs::remove_file(&from);
+        Ok(ok)
+    })
+    .await
+    .map_err(failure)??;
+    if !whole {
+        return Err(Error::new(
+            "object_mismatch",
+            format!("{} arrived damaged; run sync again.", want.hash),
+        ));
+    }
+    Ok(true)
+}
+
+/// One file into place: false where the host does not have it.
+async fn fetch_one(
+    conn: &Connection,
+    want: &Want,
+    meter: &crate::Meter,
+    packs: &std::sync::atomic::AtomicBool,
+) -> Result<bool> {
+    crate::check_cancel()?;
+    let (hash, size, dest) = (want.hash.as_str(), want.size, want.dest.as_path());
+    tokio::fs::create_dir_all(dest.parent().unwrap()).await?;
+    let part = dest.with_extension("part");
+    // Compressed where that helps and nothing of the plain file is here yet.
+    if want.compress
+        && size >= 64 << 10
+        && packs.load(Ordering::Relaxed)
+        && !tokio::fs::try_exists(&part).await.unwrap_or(false)
+        && fetch_packed(conn, want, meter, packs).await?
+    {
+        return Ok(true);
+    }
+    let mut hasher = blake3::Hasher::new();
+    let have = match tokio::fs::read(&part).await {
+        Ok(bytes) if (bytes.len() as u64) < size => {
+            hasher.update(&bytes);
+            bytes.len() as u64
+        }
+        _ => 0,
+    };
+    let mut recv = ask(conn, &format!("file {hash} {have}")).await?;
+    let mut flag = [0u8];
+    recv.read_exact(&mut flag).await.map_err(failure)?;
+    if flag[0] != b'1' {
+        return Ok(false);
+    }
+    meter.add(have);
+    let mut out = resume(&part, have).await?;
+    receive(&mut recv, &mut out, |b| {
+        hasher.update(b);
+        meter.add(b.len() as u64);
+    })
+    .await?;
     out.sync_all().await?;
     drop(out); // Windows will not rename a file still open
     if hasher.count() != size || hasher.finalize().to_hex().as_str() != hash {
@@ -564,7 +880,7 @@ async fn fetch_one(
         ));
     }
     tokio::fs::rename(&part, dest).await?;
-    Ok(())
+    Ok(true)
 }
 
 /// Offers reports to the host and, once accepted, sends them (resuming cut files). `waiting` runs

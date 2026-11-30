@@ -177,6 +177,8 @@ impl Host {
                     Origin::Url { .. } => "url".to_owned(),
                 };
                 let (size, hash) = cache.one(&path)?;
+                // The archive itself too: a friend it fails to download for gets it whole.
+                local.insert(hash.clone(), path.clone());
                 for member in self.members(&path, &hash)? {
                     members.insert(member.hash.clone(), (path.clone(), member.name.clone()));
                     let from = From::Archive {
@@ -266,6 +268,7 @@ impl Host {
                 .filter(|a| used.contains(a.hash.as_str()))
                 .collect(),
             files: chosen.into_values().collect(),
+            patches: vec![],
         };
         pack.validate()?;
         let all: std::collections::HashSet<&str> =
@@ -277,7 +280,7 @@ impl Host {
             .map(|e| e.hash.as_str())
             .collect();
         members.retain(|h, _| all.contains(h.as_str()));
-        local.retain(|h, _| own.contains(h.as_str()));
+        local.retain(|h, _| own.contains(h.as_str()) || pack.archive(h).is_some());
         let published = Published {
             pack,
             local,

@@ -36,6 +36,17 @@ pub enum Origin {
     Url { url: String },
 }
 
+/// A smaller way to a file the host sends, for a friend whose game has `base` there (the Steam
+/// version of a downgraded game file): the host sends `hash` (`size` bytes), which turns `base` into
+/// `file`. Hashes are BLAKE3.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Patch {
+    pub file: String,
+    pub base: String,
+    pub hash: String,
+    pub size: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Archive {
     pub hash: String,
@@ -62,6 +73,8 @@ pub struct Pack {
     /// Files friends can send the host (`sms send`): `Documents/…` or `Game/…`, `*` in the name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<Patch>,
 }
 
 /// A pack as sent and saved: compact JSON, gzipped (a 175,000-file pack is 76 MB of JSON, 9 MB so).
@@ -173,6 +186,7 @@ pub(crate) fn sample() -> Pack {
         plugins: vec!["*A.esp".into()],
         loadorder: vec!["Skyrim.esm".into(), "A.esp".into()],
         reports: vec![],
+        patches: vec![],
         ini: Ini::new(),
         archives: vec![Archive {
             hash: "a".repeat(64),

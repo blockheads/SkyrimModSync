@@ -104,7 +104,9 @@ Runtime Swapper: the pack needs the downgraded game files, which are in the game
   (or after the swapper's persistent downgrade). The converter checks each against the swapper's manifest
   (SHA-256), copies it to host/runtime/ (what the pack names and the host sends; a copy from an earlier run
   serves once the game is restored) and refuses (runtime_not_downgraded) when one is neither. The swapper's
-  own files (its exe, version.dll, RuntimeSwap/) are left out
+  own files (its exe, version.dll, RuntimeSwap/) are left out. While the game is as Steam installed it, each
+  downgraded file also gets a patch from the installed one (zstd with the installed file as its prefix,
+  kept in host/patches/, reused while Skyrim runs): pack.patches names {file, base, hash, size}
 ```
 
 Measured 2026-11-29 (Gate to Sovngarde + 2 add-ons, 188,834 files / 128 GB, 2,208 archives / 66 GB, SSD, 28
@@ -119,8 +121,23 @@ the pack's bytes, identical to Vortex's except the 18 files the review names.
 ```
 one iroh connection, one stream per request, 8 at a time:
   "pack"                  → the pack JSON
+  "pack.gz"               → the same, gzipped
   "file <hash> <offset>"  → '1' + bytes from the host's own file, or '0'
-friend writes <hash>.part, checks size and hash, renames into the store; a cut file resumes
+  "zfile <hash> <offset>" → '1' + compressed size (8 bytes LE) + zstd bytes from the offset; '2' where
+                            compressing saves under a tenth (the friend asks for "file" then)
+friend writes <hash>.part (.zpart compressed), checks size and hash, renames into the store; a cut file
+resumes; small files go first. A hash may be a pack file's, a patch's, or a pack archive's.
+
+What a friend asks the host for (sync.rs), in this order:
+  1. archives Nexus or a link failed to give after 3 tries: whole, where the archive is not much larger
+     than the files wanted from it (else those files one by one, each extracted by the host)
+  2. patches for game files whose own copy is the patch's base; applied locally, checked by hash
+  3. every file still missing, compressed where the host offers
+
+Route: iroh starts each connection on a relay and moves to a direct path when the routers allow. Measured
+2026-11-29 through the public relay only: 0.13 MB/s, 6.5 s round trips; direct on one machine 276 MB/s.
+Both sides say which route they have; `sms host --port N` binds a fixed UDP port to forward on the router
+(keeping the relay for finding each other). SMS_RELAY_ONLY=1 makes a friend use the relay only (tests).
 ```
 
 Reports (`reports.rs`, v0.10), the other way, both sides asked:

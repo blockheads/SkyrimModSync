@@ -259,6 +259,7 @@ impl World {
                 published,
                 inbox,
                 Some(addr),
+                None,
                 |_| tx.send(()).unwrap(),
                 || flag.load(Ordering::Relaxed),
             )
@@ -449,6 +450,13 @@ fn without_a_key_nexus_mods_come_from_the_host() {
         "extracted by the host from its archive"
     );
     assert_eq!(w.read("Data/Scripts/a.pex"), b"script");
+    let pack = w.host.published().unwrap().unwrap().pack;
+    let whole = pack
+        .archives
+        .iter()
+        .filter(|a| w.store().downloads().join(&a.hash).is_file())
+        .count();
+    assert_eq!(whole, 2, "the host sent the Nexus archive whole");
 }
 
 #[test]
@@ -980,6 +988,7 @@ impl Rig {
             archives: vec![],
             files,
             reports: vec![],
+            patches: vec![],
         }
     }
     fn plan(&self, pack: &Pack) -> deploy::Plan {
@@ -1746,6 +1755,122 @@ fn a_swapper_game_gives_its_downgraded_files_once_they_are_there() {
     assert_eq!(esm(&again).hash, hash_of(b"esm 1.6"));
 }
 
+#[test]
+fn a_friend_on_the_steam_version_gets_a_downgraded_file_as_a_small_patch() {
+    let v = vortex_world();
+    let game = &v.opts.game;
+    // Bytes that do not compress; the downgraded version differs in a few places.
+    let mut x = 7u64;
+    let installed: Vec<u8> = (0..300_000)
+        .map(|_| {
+            x = x
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (x >> 33) as u8
+        })
+        .collect();
+    let mut downgraded = installed.clone();
+    for i in (0..downgraded.len()).step_by(50_000) {
+        downgraded[i] ^= 0xff;
+    }
+    let manifest = serde_json::json!({"sourceVersion": "1.7.104", "targetVersion": "1.6.1170", "files": [
+        {"path": "Data/Skyrim.esm", "sourceSha256": sha256_hex(&installed), "targetSha256": sha256_hex(&downgraded)},
+    ]});
+    write(
+        game,
+        "RuntimeSwap/manifest.json",
+        &serde_json::to_vec(&manifest).unwrap(),
+    );
+    // While Skyrim runs the game only has the downgraded file: no patch can be made yet.
+    write(game, "Data/Skyrim.esm", &downgraded);
+    let (running, _) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    assert!(running.pack.patches.is_empty());
+    // As installed again: a patch from the installed file to the kept downgraded copy.
+    write(game, "Data/Skyrim.esm", &installed);
+    let (mut published, report) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    let patch = published.pack.patches[0].clone();
+    assert_eq!(
+        (patch.file.clone(), patch.base.clone()),
+        (hash_of(&downgraded), hash_of(&installed))
+    );
+    assert!(patch.size < 5_000, "{}", patch.size);
+    assert_eq!((report.patches, report.patched_bytes), (1, 300_000));
+    // Running again the patch from before serves.
+    write(game, "Data/Skyrim.esm", &downgraded);
+    let (again, _) = crate::vortex::convert(&v.opts, &v.host).unwrap();
+    assert_eq!(again.pack.patches, vec![patch.clone()]);
+    // A file of the host's that compresses, for the transfer below.
+    let text: Vec<u8> = b"the same line again and again\n".repeat(10_000);
+    write(&v.root, "big.txt", &text);
+    published
+        .local
+        .insert(hash_of(&text), v.root.join("big.txt"));
+    let extracted = published.extracted.clone();
+
+    let addr: SocketAddr = {
+        let l = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (key, flag, pack) = (v.host.key().unwrap(), stop.clone(), published.pack.clone());
+    std::thread::spawn(move || {
+        peer::serve(
+            key,
+            published,
+            None,
+            Some(addr),
+            None,
+            |_| tx.send(()).unwrap(),
+            || flag.load(Ordering::Relaxed),
+        )
+        .unwrap()
+    });
+    rx.recv().unwrap();
+
+    // A friend with the game as Steam installs it.
+    let f = v.root.join("friend");
+    for e in &pack.files {
+        if e.from == From::Base && e.path != "Data/Skyrim.esm" {
+            write(
+                &f,
+                &format!("game/{}", e.path),
+                &fs::read(game.join(&e.path)).unwrap(),
+            );
+        }
+    }
+    write(&f, "game/Data/Skyrim.esm", &installed);
+    fs::create_dir_all(f.join("local")).unwrap();
+    fs::create_dir_all(f.join("docs")).unwrap();
+    let friend = Game {
+        root: f.join("game"),
+        local: f.join("local"),
+        documents: f.join("docs"),
+    };
+    let store = Store::open(&f.join("store")).unwrap();
+    let net = Net::with("http://127.0.0.1:1", "http://127.0.0.1:1", false, None).unwrap();
+    let synced = sync::sync(&pack, &friend, &store, &net, Some(addr), None).unwrap();
+    assert!(store.has(&hash_of(&downgraded), 300_000));
+    let from_host = synced["host_bytes"].as_u64().unwrap();
+    assert!(from_host < 300_000, "the patch, not the file: {synced}");
+
+    // A large file that compresses travels compressed, and arrives as it was.
+    peer::fetch_files(
+        &pack.host,
+        Some(addr),
+        &store,
+        &[(hash_of(&text), text.len() as u64)],
+    )
+    .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    assert!(fs::read(store.object(&hash_of(&text))).unwrap() == text);
+    assert!(extracted.join(format!("{}.zst", hash_of(&text))).is_file());
+    assert!(!store
+        .object(&hash_of(&text))
+        .with_extension("zpart")
+        .exists());
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::Digest;
     sha2::Sha256::digest(bytes)
@@ -1968,6 +2093,15 @@ fn host_file_patterns() {
 /// A web server with one file at any path; with `ranges` it answers Range requests (206), else it
 /// always sends the whole file. Returns its address and the Range header of each request so far.
 fn file_server(body: Vec<u8>, ranges: bool) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    file_server_after(body, ranges, std::time::Duration::ZERO)
+}
+
+/// A file server that waits before each answer, like a far or busy one.
+fn file_server_after(
+    body: Vec<u8>,
+    ranges: bool,
+    wait: std::time::Duration,
+) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let asked = Arc::new(Mutex::new(vec![]));
@@ -1984,6 +2118,7 @@ fn file_server(body: Vec<u8>, ranges: bool) -> (String, Arc<Mutex<Vec<Option<Str
                 line.clear();
             }
             seen.lock().unwrap().push(range.clone());
+            std::thread::sleep(wait);
             let (status, part, extra) = match range.filter(|_| ranges) {
                 Some(r) => {
                     let (from, to) = r.split_once('-').unwrap();
@@ -2052,6 +2187,22 @@ fn a_speed_limit_asks_for_pieces_no_faster_than_the_limit() {
         let size = to.parse::<u64>().unwrap() + 1 - from.parse::<u64>().unwrap();
         assert!(size <= 32 << 10, "{r:?}");
     }
+}
+
+#[test]
+fn a_speed_limit_is_reached_where_the_server_is_slow_to_answer() {
+    // Each piece costs a wait for the server: pieces grow and the time waited is not lost.
+    let body = some_bytes(6_000_000);
+    let (base, asked) =
+        file_server_after(body.clone(), true, std::time::Duration::from_millis(200));
+    let net = limited_net(2_000_000);
+    let dir = tempfile::tempdir().unwrap();
+    let start = std::time::Instant::now();
+    let path = net.download(&base, dir.path(), None, None).unwrap();
+    let took = start.elapsed().as_secs_f64();
+    assert_eq!(fs::read(path).unwrap(), body);
+    assert!((2.6..4.0).contains(&took), "3 seconds at the limit: {took}");
+    assert!(asked.lock().unwrap().len() <= 12, "{asked:?}");
 }
 
 #[test]

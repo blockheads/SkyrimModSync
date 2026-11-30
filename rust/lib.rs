@@ -11,6 +11,7 @@ pub mod launch;
 pub mod list;
 pub mod net;
 pub mod pack;
+pub mod patch;
 pub mod peer;
 pub mod reports;
 pub mod rules;
@@ -165,7 +166,12 @@ pub mod throttle {
         rate: AtomicU64,
         /// When the bytes taken so far are paid for.
         paid: Mutex<Option<Instant>>,
+        /// About how long a server takes to start answering a request for a piece (microseconds).
+        overhead: AtomicU64,
     }
+    /// Time left unused is kept, up to this much: a download that spent it waiting on a server
+    /// still reaches the limit, and no second carries more than one and a half times the limit.
+    const SAVED: Duration = Duration::from_millis(500);
     impl Throttle {
         /// Bytes a second; 0 for no limit.
         pub fn set(&self, bytes_per_second: u64) {
@@ -176,10 +182,24 @@ pub mod throttle {
         pub fn rate(&self) -> u64 {
             self.rate.load(Ordering::Relaxed)
         }
+        /// A server took this long to start answering a request for a piece.
+        pub fn answered(&self, after: Duration) {
+            let sample = after.min(Duration::from_secs(2)).as_micros() as u64;
+            let old = self.overhead.load(Ordering::Relaxed);
+            let new = if old == 0 {
+                sample
+            } else {
+                (3 * old + sample) / 4
+            };
+            self.overhead.store(new.max(1), Ordering::Relaxed);
+        }
         /// How much of a file to ask a server for at once under the limit: an eighth of a second's
-        /// worth, 32 KB to 2 MB.
+        /// worth where servers answer at once, up to half a second's where they are slow to (each
+        /// piece costs one wait for the server, so pieces are twice that wait), 32 KB to 16 MB.
         pub fn piece(&self) -> u64 {
-            (self.rate() / 8).clamp(32 << 10, 2 << 20)
+            let wait = self.overhead.load(Ordering::Relaxed) as f64 / 1e6;
+            let seconds = (2.0 * wait).clamp(0.125, 0.5);
+            ((self.rate() as f64 * seconds) as u64).clamp(32 << 10, 16 << 20)
         }
         /// How much to read at once (of at most `max`) from a stream that is slowed by reading it
         /// slowly: a tenth of a second's worth; `max` without a limit.
@@ -197,10 +217,10 @@ pub mod throttle {
             }
             let now = Instant::now();
             let mut paid = self.paid.lock().unwrap();
-            let until = paid.map_or(now, |p| p.max(now))
-                + Duration::from_secs_f64(bytes as f64 / rate as f64);
+            let from = paid.map_or(now, |p| p.max(now.checked_sub(SAVED).unwrap_or(now)));
+            let until = from + Duration::from_secs_f64(bytes as f64 / rate as f64);
             *paid = Some(until);
-            until - now
+            until.saturating_duration_since(now)
         }
     }
 
@@ -327,6 +347,32 @@ mod throttle_tests {
         t.set(100_000);
         assert_eq!((t.chunk(1 << 20), t.piece()), (10_000, 32 << 10));
         t.set(40_000_000);
-        assert_eq!(t.piece(), 2 << 20);
+        assert_eq!(t.piece(), 5_000_000, "an eighth of a second's worth");
+        t.answered(std::time::Duration::from_millis(200));
+        assert_eq!(t.piece(), 16_000_000, "twice the server's wait");
+        t.answered(std::time::Duration::from_secs(9));
+        assert_eq!(
+            t.piece(),
+            16 << 20,
+            "half a second's at most, 16 MB at most"
+        );
+    }
+
+    #[test]
+    fn time_not_used_is_kept_up_to_half_a_second() {
+        let t = super::throttle::Throttle::default();
+        t.set(1_000_000);
+        assert!(
+            t.delay(100_000).as_secs_f64() > 0.09,
+            "nothing saved at first"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        assert!(t.delay(250_000).is_zero(), "0.3 s was saved");
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let wait = t.delay(1_000_000).as_secs_f64();
+        assert!(
+            (0.4..0.6).contains(&wait),
+            "only half a second is kept: {wait}"
+        );
     }
 }
