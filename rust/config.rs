@@ -36,8 +36,17 @@ pub struct Settings {
     /// Archives unpacking at once (default: half the processor's threads, 2 to 8).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unpacks: Option<usize>,
+    /// The most to download, in MB a second (megabytes, not megabits); 0 or absent for no limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit: Option<f64>,
 }
 impl Settings {
+    /// The download speed limit in bytes a second; 0 for none.
+    pub fn speed_limit_bytes(&self) -> u64 {
+        self.speed_limit
+            .filter(|mb| mb.is_finite() && *mb > 0.0)
+            .map_or(0, |mb| (mb * 1_000_000.0) as u64)
+    }
     /// How many archives download and unpack at once: the saved numbers, else the defaults.
     pub fn parallel(&self) -> (usize, usize) {
         let threads = std::thread::available_parallelism().map_or(4, |n| n.get());

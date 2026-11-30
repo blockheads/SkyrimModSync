@@ -44,6 +44,8 @@ struct App {
     /// Archives to download and to unpack at once.
     downloads: usize,
     unpacks: usize,
+    /// MB a second; 0 for no limit.
+    speed_limit: f64,
     code: String,
     shared: Arc<Mutex<Shared>>,
 }
@@ -138,6 +140,7 @@ impl App {
             key_saved: config::nexus_key().ok().flatten().is_some(),
             downloads: s.parallel().0,
             unpacks: s.parallel().1,
+            speed_limit: s.speed_limit.unwrap_or(0.0),
             code,
             shared,
         }
@@ -164,7 +167,11 @@ impl App {
             path(&self.store),
             self.key.trim().to_owned(),
         );
-        let parallel = (Some(self.downloads), Some(self.unpacks));
+        let parallel = (
+            Some(self.downloads),
+            Some(self.unpacks),
+            Some(self.speed_limit),
+        );
         let (shared, ctx) = (self.shared.clone(), ctx.clone());
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
@@ -250,10 +257,12 @@ impl App {
     /// Installs the newer release and starts it in place of this window.
     fn update_sms(&self, ctx: &egui::Context, release: update::Release) {
         self.start(ctx, "Updating sms...", move |_, _| {
-            update::install(&release)?;
-            std::process::Command::new(std::env::current_exe()?)
-                .args(std::env::args_os().skip(1))
-                .spawn()?;
+            // Swapped after this window closes: the helper starts the new sms itself.
+            if update::install(&release, true)? == update::Replaced::Now {
+                std::process::Command::new(std::env::current_exe()?)
+                    .args(std::env::args_os().skip(1))
+                    .spawn()?;
+            }
             std::process::exit(0);
         });
     }
@@ -338,6 +347,15 @@ impl eframe::App for App {
                             ui.label("Unpack at once");
                             ui.add(egui::DragValue::new(&mut self.unpacks).range(1..=64))
                                 .on_hover_text("Mods unpacking at the same time. Each can use a few hundred MB of memory.");
+                            ui.end_row();
+                            ui.label("Speed limit");
+                            ui.add(
+                                egui::DragValue::new(&mut self.speed_limit)
+                                    .range(0.0..=10_000.0)
+                                    .speed(0.5)
+                                    .suffix(" MB/s"),
+                            )
+                            .on_hover_text("The most to download, in megabytes a second. 0 is no limit.");
                             ui.end_row();
                         });
                 });

@@ -65,6 +65,9 @@ enum Command {
         /// a few hundred MB of memory.
         #[arg(long)]
         unpacks: Option<usize>,
+        /// The most to download, in MB a second (megabytes; 0 for no limit).
+        #[arg(long, value_name = "MB_PER_SECOND")]
+        speed_limit: Option<f64>,
     },
     /// Sync a pack and put it in the game; then start Skyrim from Steam. Without a code: the last one.
     /// Lists what is out of sync and asks before downloading.
@@ -252,7 +255,7 @@ fn setup(
     documents: Option<PathBuf>,
     key_stdin: bool,
     interactive: bool,
-    parallel: (Option<usize>, Option<usize>),
+    parallel: (Option<usize>, Option<usize>, Option<f64>),
 ) -> Result<Value> {
     let mut s = Settings::load()?;
     let game = match game.or_else(beside_game).or(s.game.clone()) {
@@ -336,6 +339,34 @@ fn setup(
         "Mods to unpack at once (each can use a few hundred MB of memory)?",
         default_unpacks,
     )?;
+    // 0 is "no limit", saved so the question comes once.
+    s.speed_limit = match parallel.2.or(s.speed_limit) {
+        Some(mb) if mb.is_finite() && mb >= 0.0 => Some(mb),
+        Some(_) => {
+            return Err(Error::new(
+                "invalid_number",
+                "The speed limit is a number of MB a second, 0 for none.",
+            ))
+        }
+        None if asking => Some(
+            config::ask(
+                "Download speed limit in MB a second (0 for none)?",
+                Some("0"),
+                true,
+            )?
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|mb| mb.is_finite() && *mb >= 0.0)
+            .ok_or_else(|| {
+                Error::new(
+                    "invalid_number",
+                    "Expected a number of MB a second, 0 for none.",
+                )
+            })?,
+        ),
+        None => None,
+    };
     s.save()?;
 
     let nexus = match config::nexus_key()? {
@@ -379,7 +410,15 @@ fn ready(interactive: bool) -> Result<Settings> {
         .and_then(|b| files::root(&b).ok())
         .is_some_and(|b| Some(b) != s.game);
     if s.game.is_none() || s.store.is_none() || moved {
-        let r = setup(None, None, None, None, false, interactive, (None, None))?;
+        let r = setup(
+            None,
+            None,
+            None,
+            None,
+            false,
+            interactive,
+            (None, None, None),
+        )?;
         if r["nexus_premium"] != true {
             eprintln!("{NO_KEY}");
         }
@@ -809,9 +848,17 @@ fn offer_update(command: &Option<Command>) -> Option<ExitCode> {
         eprintln!("Later, then: `sms update` any time.");
         return None;
     }
-    if let Err(e) = update::install(&release) {
-        eprintln!("error: {}", e.message);
-        return None;
+    match update::install(&release, false) {
+        Err(e) => {
+            eprintln!("error: {}", e.message);
+            return None;
+        }
+        // The new sms goes in once this one has closed: nothing more to run now.
+        Ok(update::Replaced::AfterExit) => {
+            eprintln!("Start sms again in a few seconds.");
+            return Some(ExitCode::SUCCESS);
+        }
+        Ok(update::Replaced::Now) => {}
     }
     let status = std::process::Command::new(std::env::current_exe().ok()?)
         .args(std::env::args_os().skip(1))
@@ -975,6 +1022,7 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             key_stdin,
             downloads,
             unpacks,
+            speed_limit,
         } => setup(
             game,
             store,
@@ -982,7 +1030,7 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             documents,
             key_stdin,
             interactive,
-            (downloads, unpacks),
+            (downloads, unpacks, speed_limit),
         ),
         Command::Enable {
             code,
@@ -1023,8 +1071,8 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
                 if !yes && (json_mode || !confirm(&update_question(&r))?) {
                     return Ok(json!({"state": "declined", "latest": r.version}));
                 }
-                update::install(&r)?;
-                Ok(json!({"state": "updated", "version": r.version}))
+                let after_exit = update::install(&r, false)? == update::Replaced::AfterExit;
+                Ok(json!({"state": "updated", "version": r.version, "after_exit": after_exit}))
             }
         },
         Command::Status => status(),

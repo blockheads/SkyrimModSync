@@ -229,6 +229,8 @@ pub fn sync(
     own: Option<&Published>,
 ) -> Result<Value> {
     let _lock = files::Lock::take(&store.root.join("lock"))?;
+    let settings = crate::config::Settings::load()?;
+    crate::throttle::set(settings.speed_limit_bytes());
     comparing();
     let mut cache = store.hashes();
     let plan = deploy::plan(pack, game, &mut cache, |e| {
@@ -310,7 +312,7 @@ pub fn sync(
     let mut failed = vec![];
     // Downloaders take the next archive from the queue and hand each finished one to the unpackers.
     // An unpacker may hold a 256 MB RAR member in memory, so those are fewer.
-    let (downloads, unpacks) = crate::config::Settings::load()?.parallel();
+    let (downloads, unpacks) = settings.parallel();
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (done, to_unpack) = std::sync::mpsc::channel::<(usize, Result<PathBuf>)>();
     let to_unpack = std::sync::Mutex::new(to_unpack);

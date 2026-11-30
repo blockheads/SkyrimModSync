@@ -109,9 +109,20 @@ pub fn verify(binary: &[u8], sums: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Puts `binary` where `exe` is. Windows cannot overwrite a running program, but can rename it: the
-/// old one becomes `<exe>.old`, removed on the next start.
-pub fn replace(exe: &Path, binary: &[u8]) -> Result<()> {
+/// How an update got in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Replaced {
+    /// The new program is in place.
+    Now,
+    /// Windows refused to move the running program (os error 50 on some drives): a helper puts the
+    /// new one in place once this program has closed.
+    AfterExit,
+}
+
+/// Puts `binary` where `exe` is. Windows cannot overwrite a running program, but can usually rename
+/// it: the old one becomes `<exe>.old`, removed on the next start. Where it cannot, the swap waits
+/// for this program to close (`relaunch` starts the new one then).
+pub fn replace(exe: &Path, binary: &[u8], relaunch: bool) -> Result<Replaced> {
     let dir = exe
         .parent()
         .ok_or_else(|| Error::new("update_failed", "No folder for sms."))?;
@@ -137,15 +148,57 @@ pub fn replace(exe: &Path, binary: &[u8]) -> Result<()> {
     if cfg!(windows) {
         let old = old_path(exe);
         let _ = std::fs::remove_file(&old);
-        move_file(exe, &old).map_err(|e| step("move the running sms aside", e))?;
-        if let Err(e) = move_file(&fresh, exe) {
-            let _ = move_file(&old, exe);
-            return Err(step("put the new sms in place", e));
+        let swapped = move_file(exe, &old).and_then(|()| {
+            move_file(&fresh, exe).inspect_err(|_| {
+                let _ = move_file(&old, exe);
+            })
+        });
+        if let Err(e) = swapped {
+            return match after_exit(&fresh, exe, relaunch) {
+                Ok(()) => Ok(Replaced::AfterExit),
+                Err(_) => Err(step("replace the running sms", e)),
+            };
         }
     } else {
         move_file(&fresh, exe).map_err(|e| step("put the new sms in place", e))?;
     }
-    Ok(())
+    let _ = relaunch;
+    Ok(Replaced::Now)
+}
+
+/// The helper script that swaps `fresh` in for `exe` once nothing holds `exe` open: it retries for
+/// a minute, then starts the new program if asked, and deletes itself.
+pub fn swap_script(fresh: &Path, exe: &Path, relaunch: bool) -> String {
+    let start = if relaunch {
+        format!("start \"\" \"{}\"\r\n", exe.display())
+    } else {
+        String::new()
+    };
+    format!(
+        "@echo off\r\nset tries=0\r\n:again\r\nmove /y \"{fresh}\" \"{exe}\" >nul 2>&1\r\nif not exist \"{fresh}\" goto done\r\nset /a tries+=1\r\nif %tries% geq 60 goto end\r\nping -n 2 127.0.0.1 >nul\r\ngoto again\r\n:done\r\n{start}:end\r\ndel \"%~f0\"\r\n",
+        fresh = fresh.display(),
+        exe = exe.display(),
+    )
+}
+
+/// Starts the helper script, hidden; it outlives this program.
+fn after_exit(fresh: &Path, exe: &Path, relaunch: bool) -> std::io::Result<()> {
+    let script = fresh.with_extension("cmd");
+    std::fs::write(&script, swap_script(fresh, exe, relaunch))?;
+    let mut command = std::process::Command::new("cmd");
+    command
+        .arg("/c")
+        .arg(&script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.spawn().map(|_| ())
 }
 
 /// A rename that replaces `to`. On Windows, MoveFileExW: std's rename can fail with
@@ -173,8 +226,8 @@ fn old_path(exe: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Downloads `release`, checks it and replaces this program.
-pub fn install(release: &Release) -> Result<()> {
+/// Downloads `release`, checks it and replaces this program (see `replace`).
+pub fn install(release: &Release, relaunch: bool) -> Result<Replaced> {
     crate::say(
         "updating",
         &format!("Downloading sms {}...", release.version),
@@ -184,13 +237,20 @@ pub fn install(release: &Release) -> Result<()> {
     let binary = c.get(&release.binary).send()?.error_for_status()?.bytes()?;
     let sums = c.get(&release.sums).send()?.error_for_status()?.text()?;
     verify(&binary, &sums, asset_name())?;
-    replace(&std::env::current_exe()?, &binary)?;
+    let replaced = replace(&std::env::current_exe()?, &binary, relaunch)?;
+    let text = match replaced {
+        Replaced::Now => format!("Updated to sms {}.", release.version),
+        Replaced::AfterExit => format!(
+            "sms {} goes in as soon as this one closes.",
+            release.version
+        ),
+    };
     crate::say(
         "updated",
-        &format!("Updated to sms {}.", release.version),
-        serde_json::json!({"version": release.version}),
+        &text,
+        serde_json::json!({"version": release.version, "after_exit": replaced == Replaced::AfterExit}),
     );
-    Ok(())
+    Ok(replaced)
 }
 
 /// The previous binary left by an update on Windows.
@@ -226,7 +286,20 @@ mod tests {
             verify(b"tampered", &sums, asset_name()).unwrap_err().code,
             "update_failed"
         );
-        replace(&exe, new).unwrap();
+        assert_eq!(replace(&exe, new, false).unwrap(), Replaced::Now);
         assert_eq!(std::fs::read(&exe).unwrap(), new);
+    }
+    #[test]
+    fn the_swap_script_moves_the_new_program_in_and_starts_it_if_asked() {
+        let (fresh, exe) = (
+            Path::new(r"C:\Games\Skyrim\.sms-update-7"),
+            Path::new(r"C:\Games\Skyrim\sms.exe"),
+        );
+        let script = swap_script(fresh, exe, true);
+        assert!(
+            script.contains(r#"move /y "C:\Games\Skyrim\.sms-update-7" "C:\Games\Skyrim\sms.exe""#)
+        );
+        assert!(script.contains(r#"start "" "C:\Games\Skyrim\sms.exe""#));
+        assert!(!swap_script(fresh, exe, false).contains("start "));
     }
 }

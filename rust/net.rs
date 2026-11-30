@@ -65,11 +65,13 @@ impl Net {
         let mut buf = vec![0; 1 << 20];
         loop {
             crate::check_cancel()?;
-            let n = src.read(&mut buf)?;
+            let want = crate::throttle::chunk(buf.len());
+            let n = src.read(&mut buf[..want])?;
             if n == 0 {
                 break;
             }
             std::io::Write::write_all(&mut out, &buf[..n])?;
+            std::thread::sleep(crate::throttle::delay(n));
             if let Some(m) = meter {
                 m.add(n as u64);
             }

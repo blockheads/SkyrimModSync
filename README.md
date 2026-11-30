@@ -106,6 +106,8 @@ next to the list. Nothing arrives without your yes.
   `SMS_NO_UPDATE=1` turns the check off).
 - `sms check [code]` lists what is out of sync without downloading.
 - `sms status` shows what is set up and enabled; `sms clean` frees space from old versions; `sms clean --downloads` also deletes the downloaded archives once they are unpacked.
+- `sms setup --speed-limit 5` keeps downloads under 5 MB a second (0 for no limit); `--downloads` and
+  `--unpacks` set how many mods download and unpack at once. The window's Setup has the same three.
 - Everyone needs the same Skyrim version and edition (Anniversary content included or not). Game `.bsa`
   files and Creation Club plugins (`cc*.esm`/`.esl`, `_ResourcePack.esl`, and `Skyrim.ccc`, which lists them) are the
   exception: a friend missing

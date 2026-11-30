@@ -151,6 +151,47 @@ pub fn set_progress_sink(sink: impl Fn(&str, f32) + Send + Sync + 'static) {
     let _ = PROGRESS.set(Box::new(sink));
 }
 
+/// The download speed limit, shared by every download of this process: each reader says how many
+/// bytes it took and sleeps as long as it is told.
+pub mod throttle {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    };
+    use std::time::{Duration, Instant};
+
+    static RATE: AtomicU64 = AtomicU64::new(0);
+    /// When the bytes taken so far are paid for.
+    static PAID: Mutex<Option<Instant>> = Mutex::new(None);
+
+    /// Bytes a second; 0 for no limit.
+    pub fn set(bytes_per_second: u64) {
+        RATE.store(bytes_per_second, Ordering::Relaxed);
+        *PAID.lock().unwrap() = None;
+    }
+    /// How much to read at once (of at most `max`): a tenth of a second's worth, so the limit holds
+    /// smoothly; `max` without a limit.
+    pub fn chunk(max: usize) -> usize {
+        match RATE.load(Ordering::Relaxed) {
+            0 => max,
+            rate => ((rate / 10) as usize).clamp(4096, max.max(4096)).min(max),
+        }
+    }
+    /// How long to wait after taking `bytes`.
+    pub fn delay(bytes: usize) -> Duration {
+        let rate = RATE.load(Ordering::Relaxed);
+        if rate == 0 {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let mut paid = PAID.lock().unwrap();
+        let until =
+            paid.map_or(now, |p| p.max(now)) + Duration::from_secs_f64(bytes as f64 / rate as f64);
+        *paid = Some(until);
+        until - now
+    }
+}
+
 /// Bytes arriving for one stage of a sync (several downloads at once add to it).
 pub struct Meter {
     label: String,
@@ -236,5 +277,28 @@ impl Meter {
             &text,
             serde_json::json!({"stage": self.label, "done": done, "total": self.total}),
         );
+    }
+}
+
+#[cfg(test)]
+mod throttle_tests {
+    #[test]
+    fn readers_share_one_speed_limit() {
+        use super::throttle::{chunk, delay, set};
+        assert_eq!(chunk(1 << 20), 1 << 20);
+        assert!(delay(1 << 20).is_zero());
+        set(1_000_000_000);
+        assert_eq!(
+            chunk(1 << 20),
+            1 << 20,
+            "a tenth of a second is over the buffer"
+        );
+        let (first, second) = (delay(50_000_000), delay(50_000_000));
+        set(0);
+        assert!((0.04..0.06).contains(&first.as_secs_f64()), "{first:?}");
+        assert!((0.09..0.11).contains(&second.as_secs_f64()), "{second:?}");
+        set(100_000);
+        assert_eq!(chunk(1 << 20), 10_000);
+        set(0);
     }
 }

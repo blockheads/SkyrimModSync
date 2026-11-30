@@ -539,7 +539,12 @@ async fn fetch_one(
     out.seek(std::io::SeekFrom::Start(have)).await?;
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = recv.read(&mut buf).await.map_err(failure)?.unwrap_or(0);
+        let want = crate::throttle::chunk(buf.len());
+        let n = recv
+            .read(&mut buf[..want])
+            .await
+            .map_err(failure)?
+            .unwrap_or(0);
         if n == 0 {
             break;
         }
@@ -547,6 +552,7 @@ async fn fetch_one(
         hasher.update(&buf[..n]);
         out.write_all(&buf[..n]).await?;
         meter.add(n as u64);
+        tokio::time::sleep(crate::throttle::delay(n)).await;
     }
     out.sync_all().await?;
     drop(out); // Windows will not rename a file still open
