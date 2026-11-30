@@ -16,7 +16,7 @@ use std::{
     net::{SocketAddr, TcpListener, UdpSocket},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc, Arc, Mutex,
     },
 };
@@ -1963,4 +1963,198 @@ fn host_file_patterns() {
     assert!(matches("Data/*.esp", "Data/x/y.esp"));
     assert!(matches("Data\\Occ_?.esp", "Data/Occ_1.esp"));
     assert!(!matches("Data/*.esp", "Data/a.esm"));
+}
+
+/// A web server with one file at any path; with `ranges` it answers Range requests (206), else it
+/// always sends the whole file. Returns its address and the Range header of each request so far.
+fn file_server(body: Vec<u8>, ranges: bool) -> (String, Arc<Mutex<Vec<Option<String>>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let asked = Arc::new(Mutex::new(vec![]));
+    let seen = asked.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut s) = stream else { continue };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let (mut line, mut range) = (String::new(), None);
+            while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                if let Some(r) = line.to_lowercase().strip_prefix("range: bytes=") {
+                    range = Some(r.trim().to_owned());
+                }
+                line.clear();
+            }
+            seen.lock().unwrap().push(range.clone());
+            let (status, part, extra) = match range.filter(|_| ranges) {
+                Some(r) => {
+                    let (from, to) = r.split_once('-').unwrap();
+                    let from: usize = from.parse().unwrap();
+                    let to = to
+                        .parse::<usize>()
+                        .map_or(body.len(), |t| (t + 1).min(body.len()));
+                    (
+                        "206 Partial Content",
+                        &body[from.min(to)..to],
+                        format!(
+                            "Content-Range: bytes {from}-{}/{}\r\n",
+                            to.saturating_sub(1),
+                            body.len()
+                        ),
+                    )
+                }
+                None => ("200 OK", &body[..], String::new()),
+            };
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n",
+                part.len()
+            );
+            // A reader that stops early (a limit set mid-file) closes the connection: not an error.
+            let _ = s
+                .write_all(head.as_bytes())
+                .and_then(|()| s.write_all(part));
+        }
+    });
+    (base, asked)
+}
+
+fn limited_net(bytes_per_second: u64) -> Net {
+    let mut net = Net::with("http://unused", "http://unused", false, None).unwrap();
+    net.throttle = Arc::new(crate::throttle::Throttle::default());
+    net.throttle.set(bytes_per_second);
+    net
+}
+
+fn some_bytes(n: usize) -> Vec<u8> {
+    (0..n).map(|i| (i * 31 % 251) as u8).collect()
+}
+
+#[test]
+fn a_speed_limit_asks_for_pieces_no_faster_than_the_limit() {
+    let body = some_bytes(400_000);
+    let (base, asked) = file_server(body.clone(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let net = limited_net(200_000);
+    let start = std::time::Instant::now();
+    let path = net
+        .download(&format!("{base}/f"), dir.path(), None, None)
+        .unwrap();
+    let took = start.elapsed().as_secs_f64();
+    assert_eq!(fs::read(path).unwrap(), body);
+    // 400 KB at 200 KB a second: two seconds, each piece waited for before it is asked.
+    assert!((1.8..3.5).contains(&took), "{took}");
+    let asked = asked.lock().unwrap();
+    assert!(asked.len() >= 12, "{asked:?}");
+    for r in asked.iter() {
+        let (from, to) = r
+            .as_deref()
+            .expect("every request names a piece")
+            .split_once('-')
+            .unwrap();
+        let size = to.parse::<u64>().unwrap() + 1 - from.parse::<u64>().unwrap();
+        assert!(size <= 32 << 10, "{r:?}");
+    }
+}
+
+#[test]
+fn a_speed_limit_changed_mid_download_takes_effect_at_once() {
+    // Lifted: 2 MB at 100 KB a second would take 20 seconds.
+    let body = some_bytes(2_000_000);
+    let (base, _) = file_server(body.clone(), true);
+    let dir = tempfile::tempdir().unwrap();
+    let net = limited_net(100_000);
+    let throttle = net.throttle.clone();
+    let lift = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        throttle.set(0);
+    });
+    let start = std::time::Instant::now();
+    let path = net
+        .download(&format!("{base}/f"), dir.path(), None, None)
+        .unwrap();
+    let took = start.elapsed().as_secs_f64();
+    lift.join().unwrap();
+    assert_eq!(fs::read(path).unwrap(), body);
+    assert!((0.6..4.0).contains(&took), "{took}");
+
+    // Set: a download with no limit gets one while it runs, and slows down to it.
+    let body = some_bytes(40_000_000);
+    let (base, asked) = file_server(body.clone(), true);
+    let net = limited_net(0);
+    let throttle = net.throttle.clone();
+    let (dir2, url) = (tempfile::tempdir().unwrap(), format!("{base}/f"));
+    let worker =
+        std::thread::spawn(move || net.download(&url, dir2.path(), None, None).map(|_| dir2));
+    // Limited before it can finish; then it must be asking for small pieces.
+    throttle.set(1_000_000);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    let so_far = asked.lock().unwrap().clone();
+    assert!(
+        !worker.is_finished(),
+        "40 MB cannot be done at 1 MB a second"
+    );
+    assert!(
+        so_far
+            .iter()
+            .skip(1)
+            .all(|r| r.as_deref().is_some_and(|r| !r.ends_with('-'))),
+        "{so_far:?}"
+    );
+    throttle.set(0);
+    worker.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_server_without_ranges_is_slowed_by_reading_slowly() {
+    let body = some_bytes(300_000);
+    let (base, asked) = file_server(body.clone(), false);
+    let dir = tempfile::tempdir().unwrap();
+    let net = limited_net(300_000);
+    let start = std::time::Instant::now();
+    let path = net
+        .download(&format!("{base}/f"), dir.path(), None, None)
+        .unwrap();
+    let took = start.elapsed().as_secs_f64();
+    assert_eq!(fs::read(path).unwrap(), body);
+    assert!((0.8..3.0).contains(&took), "{took}");
+    assert_eq!(
+        asked.lock().unwrap().len(),
+        1,
+        "one request: the whole file"
+    );
+}
+
+#[test]
+fn a_gate_lets_as_many_run_as_its_limit_says_now() {
+    let gate = Arc::new(sync::Gate::new(2));
+    let (most, stop) = (
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let workers: Vec<_> = (0..6)
+        .map(|_| {
+            let (gate, most, stop) = (gate.clone(), most.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let _pass = gate.enter();
+                most.fetch_max(gate.running(), Ordering::Relaxed);
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            })
+        })
+        .collect();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!((gate.running(), most.load(Ordering::Relaxed)), (2, 2));
+    // Raised while they run: more get in.
+    gate.set(5);
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert_eq!(gate.running(), 5);
+    // Lowered: those running go on, the sixth still waits.
+    gate.set(1);
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert_eq!(gate.running(), 5);
+    gate.set(6);
+    stop.store(true, Ordering::Relaxed);
+    for w in workers {
+        w.join().unwrap();
+    }
+    assert_eq!(gate.running(), 0);
 }

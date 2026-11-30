@@ -152,7 +152,7 @@ pub fn set_progress_sink(sink: impl Fn(&str, f32) + Send + Sync + 'static) {
 }
 
 /// The download speed limit, shared by every download of this process: each reader says how many
-/// bytes it took and sleeps as long as it is told.
+/// bytes it takes and sleeps as long as it is told. The limit may change while downloads run.
 pub mod throttle {
     use std::sync::{
         atomic::{AtomicU64, Ordering},
@@ -160,35 +160,63 @@ pub mod throttle {
     };
     use std::time::{Duration, Instant};
 
-    static RATE: AtomicU64 = AtomicU64::new(0);
-    /// When the bytes taken so far are paid for.
-    static PAID: Mutex<Option<Instant>> = Mutex::new(None);
+    #[derive(Default)]
+    pub struct Throttle {
+        rate: AtomicU64,
+        /// When the bytes taken so far are paid for.
+        paid: Mutex<Option<Instant>>,
+    }
+    impl Throttle {
+        /// Bytes a second; 0 for no limit.
+        pub fn set(&self, bytes_per_second: u64) {
+            if self.rate.swap(bytes_per_second, Ordering::Relaxed) != bytes_per_second {
+                *self.paid.lock().unwrap() = None;
+            }
+        }
+        pub fn rate(&self) -> u64 {
+            self.rate.load(Ordering::Relaxed)
+        }
+        /// How much of a file to ask a server for at once under the limit: an eighth of a second's
+        /// worth, 32 KB to 2 MB.
+        pub fn piece(&self) -> u64 {
+            (self.rate() / 8).clamp(32 << 10, 2 << 20)
+        }
+        /// How much to read at once (of at most `max`) from a stream that is slowed by reading it
+        /// slowly: a tenth of a second's worth; `max` without a limit.
+        pub fn chunk(&self, max: usize) -> usize {
+            match self.rate() {
+                0 => max,
+                rate => ((rate / 10) as usize).clamp(4096, max.max(4096)).min(max),
+            }
+        }
+        /// How long to wait for `bytes`.
+        pub fn delay(&self, bytes: usize) -> Duration {
+            let rate = self.rate();
+            if rate == 0 {
+                return Duration::ZERO;
+            }
+            let now = Instant::now();
+            let mut paid = self.paid.lock().unwrap();
+            let until = paid.map_or(now, |p| p.max(now))
+                + Duration::from_secs_f64(bytes as f64 / rate as f64);
+            *paid = Some(until);
+            until - now
+        }
+    }
 
-    /// Bytes a second; 0 for no limit.
+    static GLOBAL: std::sync::OnceLock<std::sync::Arc<Throttle>> = std::sync::OnceLock::new();
+    /// The one every download of this process shares.
+    pub fn global() -> std::sync::Arc<Throttle> {
+        GLOBAL.get_or_init(Default::default).clone()
+    }
     pub fn set(bytes_per_second: u64) {
-        RATE.store(bytes_per_second, Ordering::Relaxed);
-        *PAID.lock().unwrap() = None;
+        global().set(bytes_per_second)
     }
-    /// How much to read at once (of at most `max`): a tenth of a second's worth, so the limit holds
-    /// smoothly; `max` without a limit.
     pub fn chunk(max: usize) -> usize {
-        match RATE.load(Ordering::Relaxed) {
-            0 => max,
-            rate => ((rate / 10) as usize).clamp(4096, max.max(4096)).min(max),
-        }
+        global().chunk(max)
     }
-    /// How long to wait after taking `bytes`.
     pub fn delay(bytes: usize) -> Duration {
-        let rate = RATE.load(Ordering::Relaxed);
-        if rate == 0 {
-            return Duration::ZERO;
-        }
-        let now = Instant::now();
-        let mut paid = PAID.lock().unwrap();
-        let until =
-            paid.map_or(now, |p| p.max(now)) + Duration::from_secs_f64(bytes as f64 / rate as f64);
-        *paid = Some(until);
-        until - now
+        global().delay(bytes)
     }
 }
 
@@ -284,21 +312,21 @@ impl Meter {
 mod throttle_tests {
     #[test]
     fn readers_share_one_speed_limit() {
-        use super::throttle::{chunk, delay, set};
-        assert_eq!(chunk(1 << 20), 1 << 20);
-        assert!(delay(1 << 20).is_zero());
-        set(1_000_000_000);
+        let t = super::throttle::Throttle::default();
+        assert_eq!(t.chunk(1 << 20), 1 << 20);
+        assert!(t.delay(1 << 20).is_zero());
+        t.set(1_000_000_000);
         assert_eq!(
-            chunk(1 << 20),
+            t.chunk(1 << 20),
             1 << 20,
             "a tenth of a second is over the buffer"
         );
-        let (first, second) = (delay(50_000_000), delay(50_000_000));
-        set(0);
+        let (first, second) = (t.delay(50_000_000), t.delay(50_000_000));
         assert!((0.04..0.06).contains(&first.as_secs_f64()), "{first:?}");
         assert!((0.09..0.11).contains(&second.as_secs_f64()), "{second:?}");
-        set(100_000);
-        assert_eq!(chunk(1 << 20), 10_000);
-        set(0);
+        t.set(100_000);
+        assert_eq!((t.chunk(1 << 20), t.piece()), (10_000, 32 << 10));
+        t.set(40_000_000);
+        assert_eq!(t.piece(), 2 << 20);
     }
 }

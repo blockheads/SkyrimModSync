@@ -311,16 +311,36 @@ pub fn sync(
     let meter = (to_download > 0).then(|| crate::Meter::new("Downloading mods", to_download));
     let mut failed = vec![];
     // Downloaders take the next archive from the queue and hand each finished one to the unpackers.
-    // An unpacker may hold a 256 MB RAR member in memory, so those are fewer.
+    // An unpacker may hold a 256 MB RAR member in memory, so those are fewer. How many of each run,
+    // and the speed limit, follow the settings while this runs (`sms setup ...` or the window).
     let (downloads, unpacks) = settings.parallel();
+    let (downloading, unpacking) = (Gate::new(downloads), Gate::new(unpacks));
+    let finished = std::sync::atomic::AtomicBool::new(false);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let (done, to_unpack) = std::sync::mpsc::channel::<(usize, Result<PathBuf>)>();
     let to_unpack = std::sync::Mutex::new(to_unpack);
     let results: Vec<(usize, Result<()>)> = std::thread::scope(|s| {
-        for _ in 0..downloads.min(jobs.len()) {
+        s.spawn(|| {
+            let path = crate::config::directory().map(|d| d.join("settings.json"));
+            while !finished.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                // A file that cannot be read just now changes nothing.
+                let now = path
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| files::read_json::<crate::config::Settings>(p).ok());
+                if let Some(now) = now {
+                    crate::throttle::set(now.speed_limit_bytes());
+                    downloading.set(now.parallel().0);
+                    unpacking.set(now.parallel().1);
+                }
+            }
+        });
+        for _ in 0..jobs.len().min(MOST_AT_ONCE) {
             let done = done.clone();
-            let (next, jobs, meter) = (&next, &jobs, meter.as_ref());
+            let (next, jobs, meter, downloading) = (&next, &jobs, meter.as_ref(), &downloading);
             s.spawn(move || loop {
+                let _pass = downloading.enter();
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some((a, _)) = jobs.get(i) else { return };
                 if done
@@ -332,24 +352,29 @@ pub fn sync(
             });
         }
         drop(done);
-        let unpackers: Vec<_> = (0..unpacks.min(jobs.len()))
+        let unpackers: Vec<_> = (0..jobs.len().min(MOST_AT_ONCE))
             .map(|_| {
-                let (to_unpack, jobs) = (&to_unpack, &jobs);
+                let (to_unpack, jobs, unpacking) = (&to_unpack, &jobs, &unpacking);
                 s.spawn(move || {
                     let mut out = vec![];
                     loop {
                         let got = to_unpack.lock().map(|r| r.recv());
                         let Ok(Ok((i, path))) = got else { return out };
+                        let _pass = unpacking.enter();
                         out.push((i, path.and_then(|p| unpack_archive(&p, &jobs[i].1, store))));
                     }
                 })
             })
             .collect();
-        unpackers
+        let results = unpackers
             .into_iter()
             .flat_map(|u| u.join().unwrap_or_default())
-            .collect()
+            .collect();
+        finished.store(true, std::sync::atomic::Ordering::Relaxed);
+        results
     });
+    // Cancelled: nothing failed, and the host is not asked for what was not downloaded.
+    crate::check_cancel()?;
     let mut ok = vec![false; jobs.len()];
     let mut why: BTreeMap<usize, String> = BTreeMap::new();
     for (i, r) in results {
@@ -393,6 +418,53 @@ pub fn sync(
         "host_files": wanted.len(),
         "host_bytes": host_bytes,
     }))
+}
+
+/// The settings allow 1 to 64 at once; that many workers wait at the gates.
+const MOST_AT_ONCE: usize = 64;
+
+/// How many may run at once, a number that can change while they run: one over the limit finishes,
+/// and no new one starts until there is room.
+pub struct Gate {
+    limit: std::sync::atomic::AtomicUsize,
+    running: std::sync::Mutex<usize>,
+    room: std::sync::Condvar,
+}
+/// One running; dropping it makes room.
+pub struct Pass<'a>(&'a Gate);
+
+impl Gate {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            limit: limit.max(1).into(),
+            running: 0.into(),
+            room: std::sync::Condvar::new(),
+        }
+    }
+    pub fn set(&self, limit: usize) {
+        let limit = limit.max(1);
+        if self.limit.swap(limit, std::sync::atomic::Ordering::Relaxed) != limit {
+            self.room.notify_all();
+        }
+    }
+    /// Waits for room.
+    pub fn enter(&self) -> Pass<'_> {
+        let mut running = self.running.lock().unwrap();
+        while *running >= self.limit.load(std::sync::atomic::Ordering::Relaxed) {
+            running = self.room.wait(running).unwrap();
+        }
+        *running += 1;
+        Pass(self)
+    }
+    pub fn running(&self) -> usize {
+        *self.running.lock().unwrap()
+    }
+}
+impl Drop for Pass<'_> {
+    fn drop(&mut self) {
+        *self.0.running.lock().unwrap() -= 1;
+        self.0.room.notify_all();
+    }
 }
 
 /// One archive's file: from the store's downloads, else downloaded there.

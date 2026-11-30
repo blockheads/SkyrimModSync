@@ -9,12 +9,27 @@ use std::{
     time::Duration,
 };
 
+/// Sleeps `time`, a little at a time so Cancel is not kept waiting.
+fn pause(time: Duration) -> Result<()> {
+    let until = std::time::Instant::now() + time;
+    loop {
+        crate::check_cancel()?;
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(200)));
+    }
+}
+
 #[derive(Clone)]
 pub struct Net {
     client: reqwest::blocking::Client,
     nexus: String,
     github: String,
     pub key: Option<String>,
+    /// The speed limit downloads keep to (the process's, unless a test gives its own).
+    pub throttle: std::sync::Arc<crate::throttle::Throttle>,
 }
 
 impl Net {
@@ -39,6 +54,7 @@ impl Net {
             nexus: nexus.into(),
             github: github.into(),
             key,
+            throttle: crate::throttle::global(),
         })
     }
 
@@ -56,24 +72,96 @@ impl Net {
                 return Ok(dir.join(h));
             }
         }
-        let mut src = self.client.get(url).send()?.error_for_status()?;
         let temp = tempfile::NamedTempFile::new_in(dir)?;
         let mut out = hash::Writer {
             inner: temp.as_file(),
             hasher: blake3::Hasher::new(),
         };
         let mut buf = vec![0; 1 << 20];
+        // Bytes written so far, the file's size once known, and whether the server refused a range.
+        let (mut at, mut total, mut whole_only) = (0u64, expect.map(|e| e.0), false);
         loop {
             crate::check_cancel()?;
-            let want = crate::throttle::chunk(buf.len());
-            let n = src.read(&mut buf[..want])?;
-            if n == 0 {
+            // Under a speed limit the file is asked for a piece at a time, each piece paid for before
+            // it is asked: the network never carries more than the limit, whatever buffers hold.
+            // Without one (or where the server sends only whole files) it streams, and reading it
+            // slowly is the limit. A limit set or lifted mid-file takes effect at the next piece.
+            let piece = (self.throttle.rate() > 0 && !whole_only).then(|| {
+                let p = self.throttle.piece();
+                total.map_or(p, |t| p.min(t.saturating_sub(at)))
+            });
+            if piece == Some(0) {
                 break;
             }
-            std::io::Write::write_all(&mut out, &buf[..n])?;
-            std::thread::sleep(crate::throttle::delay(n));
-            if let Some(m) = meter {
-                m.add(n as u64);
+            let mut request = self.client.get(url);
+            match piece {
+                Some(p) => {
+                    pause(self.throttle.delay(p as usize))?;
+                    request = request.header("Range", format!("bytes={at}-{}", at + p - 1));
+                }
+                None if at > 0 => request = request.header("Range", format!("bytes={at}-")),
+                None => {}
+            }
+            let response = request.send()?;
+            if response.status().as_u16() == 416 {
+                break; // asked past the end: the file is all here
+            }
+            let mut src = response.error_for_status()?;
+            let ranged = src.status().as_u16() == 206;
+            if ranged && total.is_none() {
+                total = src
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|v| v.rsplit('/').next())
+                    .and_then(|t| t.parse().ok());
+            }
+            if !ranged && (at > 0 || piece.is_some()) {
+                // No ranges here: the whole file again from its start, read slowly.
+                whole_only = true;
+                if at > 0 {
+                    use std::io::{Seek, SeekFrom};
+                    temp.as_file().set_len(0)?;
+                    temp.as_file().seek(SeekFrom::Start(0))?;
+                    out.hasher = blake3::Hasher::new();
+                    at = 0;
+                }
+            }
+            let paid = piece.is_some() && ranged;
+            let mut got = 0u64;
+            let mut switch = false;
+            loop {
+                crate::check_cancel()?;
+                let want = if paid {
+                    buf.len()
+                } else {
+                    self.throttle.chunk(buf.len())
+                };
+                let n = src.read(&mut buf[..want])?;
+                if n == 0 {
+                    break;
+                }
+                std::io::Write::write_all(&mut out, &buf[..n])?;
+                at += n as u64;
+                got += n as u64;
+                if let Some(m) = meter {
+                    m.add(n as u64);
+                }
+                if !paid {
+                    pause(self.throttle.delay(n))?;
+                    // A limit set while a whole file streams: go on in paid pieces from here.
+                    if !whole_only && self.throttle.rate() > 0 {
+                        switch = true;
+                        break;
+                    }
+                }
+            }
+            let done = match (piece, paid) {
+                (Some(p), true) => got < p || total.is_some_and(|t| at >= t),
+                _ => !switch,
+            };
+            if done {
+                break;
             }
         }
         let (size, h) = (

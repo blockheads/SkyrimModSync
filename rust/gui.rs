@@ -46,6 +46,8 @@ struct App {
     unpacks: usize,
     /// MB a second; 0 for no limit.
     speed_limit: f64,
+    /// The three as last saved: a change is saved at once, and a running download follows it.
+    saved_limits: (usize, usize, f64),
     code: String,
     shared: Arc<Mutex<Shared>>,
 }
@@ -141,6 +143,7 @@ impl App {
             downloads: s.parallel().0,
             unpacks: s.parallel().1,
             speed_limit: s.speed_limit.unwrap_or(0.0),
+            saved_limits: (s.parallel().0, s.parallel().1, s.speed_limit.unwrap_or(0.0)),
             code,
             shared,
         }
@@ -355,11 +358,24 @@ impl eframe::App for App {
                                     .speed(0.5)
                                     .suffix(" MB/s"),
                             )
-                            .on_hover_text("The most to download, in megabytes a second. 0 is no limit.");
+                            .on_hover_text("The most to download, in megabytes a second. 0 is no limit. Changing it takes effect at once, also while downloading.");
                             ui.end_row();
                         });
                 });
             ui.add_space(6.0);
+            // Saved as they change (once setup has run), so a download under way follows them.
+            let limits = (self.downloads, self.unpacks, self.speed_limit);
+            if limits != self.saved_limits && !ctx.input(|i| i.pointer.any_down()) {
+                self.saved_limits = limits;
+                if let Ok(mut s) = Settings::load() {
+                    if s.game.is_some() {
+                        s.downloads = Some(limits.0);
+                        s.unpacks = Some(limits.1);
+                        s.speed_limit = Some(limits.2);
+                        let _ = s.save();
+                    }
+                }
+            }
             let before = self.code.clone();
             ui.horizontal(|ui| {
                 ui.label("Pack code");
