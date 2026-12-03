@@ -279,7 +279,7 @@ impl App {
         self.start(ctx, "Updating sms...", move |_, _| {
             // Swapped after this window closes: the helper starts the new sms itself.
             if update::install(&release, true)? == update::Replaced::Now {
-                std::process::Command::new(update::program()?)
+                update::relaunch()?
                     .args(std::env::args_os().skip(1))
                     .spawn()?;
             }

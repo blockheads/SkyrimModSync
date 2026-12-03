@@ -39,7 +39,10 @@ Decisions (2026-11-25):
   mod list beside it, the update's target and the relaunch after it. `$APPIMAGE` counts only when the
   running binary is inside `$APPDIR`: an AppImage terminal (Ghostty) passes both on to every shell,
   and a plain sms run there would otherwise update over the terminal. The plain binary stays in the
-  release for terminals and for its own updates.
+  release for terminals and for its own updates. Started with `--appimage-extract-and-run` (no FUSE),
+  the runtime strips the flag and sets nothing; its `APPDIR` is `appimage_extracted_<hash>`, so the
+  relaunch after an update sets `APPIMAGE_EXTRACT_AND_RUN=1` then. The runtime's license (MIT, naming
+  the libraries linked into it) ships inside, at `usr/share/doc/appimage-runtime/LICENSE`.
 - **General**: codes and links travel between friends; no catalogue, no mod content shipped.
 - **RAR read in-process** (the `unrar` crate, RARLAB's unRAR source): Nexus mods shipped as .rar work like
   zip/7z for everyone. unRAR's license allows extraction only and is not GPL-compatible as such; accepted

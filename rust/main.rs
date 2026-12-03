@@ -864,7 +864,8 @@ fn offer_update(command: &Option<Command>) -> Option<ExitCode> {
         }
         Ok(update::Replaced::Now) => {}
     }
-    let status = std::process::Command::new(update::program().ok()?)
+    let status = update::relaunch()
+        .ok()?
         .args(std::env::args_os().skip(1))
         .env("SMS_NO_UPDATE", "1")
         .status()

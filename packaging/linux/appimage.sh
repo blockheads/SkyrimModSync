@@ -13,6 +13,8 @@ mkdir -p "$app/usr/bin"
 install -m 755 "$bin" "$app/usr/bin/sms"
 ln -s usr/bin/sms "$app/AppRun"
 cp "$here/sms.desktop" "$here/sms.png" "$app/"
+# The runtime's own notice (MIT, with the libraries linked into it) travels with every copy.
+install -Dm 644 "$here/appimage-runtime-LICENSE" "$app/usr/share/doc/appimage-runtime/LICENSE"
 ln -s sms.png "$app/.DirIcon"
 mksquashfs "$app" "$dir/image.squashfs" -root-owned -noappend -comp zstd -no-xattrs -quiet
 cat "$runtime" "$dir/image.squashfs" > "$out"
