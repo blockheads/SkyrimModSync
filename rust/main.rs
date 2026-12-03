@@ -1099,7 +1099,25 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             keep_yours,
             sync_yours,
         } => {
-            let done = setup(
+            let only_keep = game.is_none()
+                && store.is_none()
+                && local.is_none()
+                && documents.is_none()
+                && !key_stdin
+                && (downloads, unpacks, speed_limit) == (None, None, None);
+            if !keep_yours.is_empty() || !sync_yours.is_empty() {
+                let mut s = Settings::load()?;
+                s.keep(&sync_yours, &keep_yours);
+                s.save()?;
+                if only_keep {
+                    // Only the list: the rest of the setup stays as it is.
+                    if interactive {
+                        eprintln!("Your own copy kept (where it differs): {:?}", s.keep_yours);
+                    }
+                    return Ok(json!({"state": "ok", "keep_yours": s.keep_yours}));
+                }
+            }
+            setup(
                 game,
                 store,
                 local,
@@ -1107,13 +1125,7 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
                 key_stdin,
                 interactive,
                 (downloads, unpacks, speed_limit),
-            )?;
-            if !keep_yours.is_empty() || !sync_yours.is_empty() {
-                let mut s = Settings::load()?;
-                s.keep(&sync_yours, &keep_yours);
-                s.save()?;
-            }
-            Ok(done)
+            )
         }
         Command::Enable {
             code,
