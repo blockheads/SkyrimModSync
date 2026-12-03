@@ -108,7 +108,7 @@ next to the list. Nothing arrives without your yes.
 ## Good to know
 
 - sms checks for a newer release every time it starts and asks before updating (`sms update` any time;
-  `SMS_NO_UPDATE=1` turns the check off).
+  `SMS_NO_UPDATE=1` turns the check off). After updating it runs your command again in the new version.
 - `sms check [code]` lists what is out of sync without downloading.
 - `sms status` shows what is set up and enabled; `sms clean` frees space from old versions; `sms clean --downloads` also deletes the downloaded archives once they are unpacked.
 - `sms setup --speed-limit 5` keeps downloads under 5 MB a second (0 for no limit); `--downloads` and

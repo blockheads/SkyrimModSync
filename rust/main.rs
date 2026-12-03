@@ -864,12 +864,20 @@ fn offer_update(command: &Option<Command>) -> Option<ExitCode> {
         }
         Ok(update::Replaced::Now) => {}
     }
-    let status = std::process::Command::new(std::env::current_exe().ok()?)
-        .args(std::env::args_os().skip(1))
-        .env("SMS_NO_UPDATE", "1")
-        .status()
-        .ok()?;
-    Some(ExitCode::from(status.code().unwrap_or(2) as u8))
+    // Never on in this process: the old code must not read what newer versions wrote.
+    let status = update::program().and_then(|exe| {
+        Ok(std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .env("SMS_NO_UPDATE", "1")
+            .status()?)
+    });
+    Some(match status {
+        Ok(s) => ExitCode::from(s.code().unwrap_or(2) as u8),
+        Err(e) => {
+            eprintln!("error: {}\nStart sms again.", e.message);
+            ExitCode::from(2)
+        }
+    })
 }
 
 /// The list `sms host add` writes to: the default one, or a new modlist.json here.

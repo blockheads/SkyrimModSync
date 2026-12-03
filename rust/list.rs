@@ -64,9 +64,8 @@ pub struct ModList {
 
 impl ModList {
     pub fn read(path: &Path) -> Result<Self> {
-        let list: Self = files::read_json(path).map_err(|e| {
-            Error::new("invalid_list", format!("{}: {}", path.display(), e.message))
-        })?;
+        let list: Self =
+            files::read_json(path).map_err(|e| Error::new("invalid_list", e.message))?;
         for r in &list.reports {
             crate::reports::valid_pattern(r)?;
         }

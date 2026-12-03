@@ -109,6 +109,19 @@ pub fn verify(binary: &[u8], sums: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// This program's file. Once an update has renamed the new one over it, Linux names the running
+/// program "<path> (deleted)": the path is where the new one is.
+pub fn program() -> Result<PathBuf> {
+    Ok(live(std::env::current_exe()?))
+}
+
+fn live(exe: PathBuf) -> PathBuf {
+    match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(p) if Path::new(p).is_file() => PathBuf::from(p),
+        _ => exe,
+    }
+}
+
 /// How an update got in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Replaced {
@@ -237,7 +250,7 @@ pub fn install(release: &Release, relaunch: bool) -> Result<Replaced> {
     let binary = c.get(&release.binary).send()?.error_for_status()?.bytes()?;
     let sums = c.get(&release.sums).send()?.error_for_status()?.text()?;
     verify(&binary, &sums, asset_name())?;
-    let replaced = replace(&std::env::current_exe()?, &binary, relaunch)?;
+    let replaced = replace(&program()?, &binary, relaunch)?;
     let text = match replaced {
         Replaced::Now => format!("Updated to sms {}.", release.version),
         Replaced::AfterExit => format!(
@@ -255,7 +268,7 @@ pub fn install(release: &Release, relaunch: bool) -> Result<Replaced> {
 
 /// The previous binary left by an update on Windows.
 pub fn tidy() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = program() {
         let _ = std::fs::remove_file(old_path(&exe));
     }
 }
@@ -288,6 +301,18 @@ mod tests {
         );
         assert_eq!(replace(&exe, new, false).unwrap(), Replaced::Now);
         assert_eq!(std::fs::read(&exe).unwrap(), new);
+    }
+    #[test]
+    fn a_program_replaced_on_linux_is_run_again_from_its_path() {
+        // Linux names a running program whose file was renamed over "<path> (deleted)".
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("sms");
+        std::fs::write(&exe, b"new").unwrap();
+        let shown = PathBuf::from(format!("{} (deleted)", exe.display()));
+        assert_eq!(live(shown.clone()), exe);
+        assert_eq!(live(exe.clone()), exe);
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(live(shown.clone()), shown);
     }
     #[test]
     fn the_swap_script_moves_the_new_program_in_and_starts_it_if_asked() {

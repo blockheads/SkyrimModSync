@@ -36,6 +36,10 @@ Decisions (2026-11-25):
   offer at its terminal. Anyone with the pack code may offer; only a yes writes anything.
 - **Self-update** (v0.10): the newest GitHub release, checked at every start (v0.10.1; once a day before); asked first; the binary is
   checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside).
+  The command then runs again in the new binary, never on in the old process (v0.11.4): Linux names a
+  program whose file was renamed over "<path> (deleted)", so before v0.11.4 the re-run failed quietly
+  and the old code went on, reading files newer versions wrote (0.10.6 read a v0.11 journal.json as its
+  bare list: "invalid type: map, expected a sequence"). JSON read errors name the file.
 - **The player's settings outlive the pack** (v0.11, for a 175,000-file pack kept on for months): config
   files the pack placed follow dpkg's conffile rule; `Data/` files the game makes while the pack is on
   stay, and leave and come back with it; the same pack enabled again while on is updated in place.

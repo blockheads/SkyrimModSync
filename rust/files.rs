@@ -35,8 +35,10 @@ pub fn relative(s: &str) -> Result<()> {
     Ok(())
 }
 
+/// Errors name the file.
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    Ok(serde_json::from_slice(&fs::read(path)?)?)
+    let read = || -> Result<T> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    read().map_err(|e| Error::new(&e.code, format!("{}: {}", path.display(), e.message)))
 }
 
 /// Written whole or not at all: a temp file, flushed, renamed over.
@@ -146,5 +148,26 @@ pub fn same_drive(a: &Path, b: &Path) -> bool {
     #[cfg(not(unix))]
     {
         a.components().next() == b.components().next()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_json_error_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("journal.json");
+        fs::write(&p, br#"{"pack":"A","ops":[]}"#).unwrap();
+        let e = read_json::<Vec<String>>(&p).unwrap_err();
+        assert_eq!(e.code, "invalid_json");
+        assert!(
+            e.message.contains(&p.display().to_string()),
+            "{}",
+            e.message
+        );
+        assert!(e.message.contains("expected a sequence"), "{}", e.message);
+        let gone = read_json::<Vec<String>>(&dir.path().join("gone.json")).unwrap_err();
+        assert!(gone.message.contains("gone.json"), "{}", gone.message);
     }
 }
