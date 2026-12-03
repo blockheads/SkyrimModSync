@@ -68,6 +68,10 @@ enum Command {
         /// The most to download, in MB a second (megabytes; 0 for no limit).
         #[arg(long, value_name = "MB_PER_SECOND")]
         speed_limit: Option<f64>,
+        /// Download the host's texture, mesh and sound BSAs where yours differ (true), or keep
+        /// yours (false, the default). Missing ones always come from the host.
+        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
+        host_bsas: Option<bool>,
     },
     /// Sync a pack and put it in the game; then start Skyrim from Steam. Without a code: the last one.
     /// Lists what is out of sync and asks before downloading.
@@ -220,6 +224,7 @@ fn game(s: &Settings) -> Result<Game> {
         root: config::require(&s.game, "game folder")?,
         local: config::require(&s.local, "settings folder")?,
         documents: config::require(&s.documents, "documents folder")?,
+        host_bsas: s.host_bsas.unwrap_or(false),
     })
 }
 fn store(s: &Settings) -> Result<Store> {
@@ -529,6 +534,27 @@ fn describe(c: &sync::Check, every: bool) -> String {
                 size(bytes)
             ));
         }
+    }
+    if !c.yours.is_empty() {
+        let bytes: u64 = c.yours.iter().map(|f| f.bytes).sum();
+        out.push_str(&format!(
+            "\nYour game BSAs that differ from the host's, kept as yours ({} files, {}; nothing to download):\n",
+            c.yours.len(),
+            size(bytes)
+        ));
+        let width = c.yours.iter().map(|f| f.path.len()).max().unwrap_or(0);
+        for f in &c.yours {
+            out.push_str(&format!("  {:width$}  {:>8}\n", f.path, size(f.bytes)));
+            if every {
+                out.push_str(&format!("      host's {}\n", f.host_hash));
+                if let Some(h) = &f.your_hash {
+                    out.push_str(&format!("      yours  {h}\n"));
+                }
+            }
+        }
+        out.push_str(
+            "  They hold textures, models and sounds: co-op works with yours. To take the host's: `sms setup --host-bsas true` (the window: Host's BSAs).\n",
+        );
     }
     if c.needs_download() && !every {
         out.push_str("\nEvery file: `sms check --files` (the window: Every file).\n");
@@ -1067,15 +1093,24 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             downloads,
             unpacks,
             speed_limit,
-        } => setup(
-            game,
-            store,
-            local,
-            documents,
-            key_stdin,
-            interactive,
-            (downloads, unpacks, speed_limit),
-        ),
+            host_bsas,
+        } => {
+            let done = setup(
+                game,
+                store,
+                local,
+                documents,
+                key_stdin,
+                interactive,
+                (downloads, unpacks, speed_limit),
+            )?;
+            if host_bsas.is_some() {
+                let mut s = Settings::load()?;
+                s.host_bsas = host_bsas;
+                s.save()?;
+            }
+            Ok(done)
+        }
         Command::Enable {
             code,
             yes,

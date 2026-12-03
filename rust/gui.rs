@@ -51,6 +51,8 @@ struct App {
     code: String,
     /// Check lists every path (and game files' hashes).
     every: bool,
+    /// Take the host's art BSAs where yours differ (saved in the settings).
+    host_bsas: bool,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -148,6 +150,7 @@ impl App {
             saved_limits: (s.parallel().0, s.parallel().1, s.speed_limit.unwrap_or(0.0)),
             code,
             every: false,
+            host_bsas: s.host_bsas.unwrap_or(false),
             shared,
         }
     }
@@ -178,7 +181,7 @@ impl App {
             Some(self.unpacks),
             Some(self.speed_limit),
         );
-        let (shared, ctx) = (self.shared.clone(), ctx.clone());
+        let (shared, ctx, host_bsas) = (self.shared.clone(), ctx.clone(), self.host_bsas);
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
                 if !key.is_empty() {
@@ -193,7 +196,11 @@ impl App {
                     (None, None)
                 };
                 setup(game, store, local, documents, false, false, parallel)?;
-                let s = Settings::load()?;
+                let mut s = Settings::load()?;
+                if s.host_bsas.unwrap_or(false) != host_bsas {
+                    s.host_bsas = Some(host_bsas);
+                    s.save()?;
+                }
                 work(&s, &shared)?;
                 let mut sh = shared.lock().unwrap();
                 sh.status = status_text(&s);
@@ -401,6 +408,14 @@ impl eframe::App for App {
                 }
                 ui.checkbox(&mut self.every, "Every file")
                     .on_hover_text("Check lists each file, and for game files yours and the host's hash.");
+                if ui
+                    .checkbox(&mut self.host_bsas, "Host's BSAs")
+                    .on_hover_text("Download the host's texture, mesh and sound BSAs where yours differ. Off: yours stay, and Check lists the ones that differ.")
+                    .changed()
+                {
+                    // What to download changed: check again before enabling.
+                    self.shared.lock().unwrap().enable = None;
+                }
                 if let Some(label) = &enable_label {
                     if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
                         self.enable(ctx);

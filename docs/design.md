@@ -55,7 +55,8 @@ players: sms (no command; setup on the first run) → pack code (gist id or link
          → fetch pack → list what is out of sync, ask → sync, enable → Play in Steam → sms disable
          (`sms check` lists only; `--yes` skips the question; the host's own sync never asks)
 the list: files and bytes in all, per mod (count, size, where from, every path), game files from the
-  host (missing / different, the host's hash and the player's); `--files` / Every file prints each path
+  host (missing / different, the host's hash and the player's), the player's own art BSAs kept though they
+  differ; `--files` / Every file prints each path
 ```
 
 ## 1. The mod list (`list.rs`)
@@ -156,7 +157,9 @@ friend: Send reports / sms send → the list's patterns, last week, newest 10 �
 
 ```
 plan → what the game and store lack; base BSAs / cc plugins missing or different → from the host (placed over the
-       player's, restored on disable); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
+       player's, restored on disable), except the art BSAs (rules::yours_will_do: Skyrim - Textures*/Meshes*/
+       Sounds) that differ: the player's stay (journaled Same) unless settings host_bsas (Setup --host-bsas,
+       the window's Host's BSAs); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
        and stays the player's (their language; every other game BSA holds all languages)
 archives 3 at a time: Nexus link (key) or URL → hash checked → wanted members into the store
 any failure / no key → those files from the host
@@ -206,6 +209,17 @@ update in place (enable, same pack name, loaded): plan = only differences, steps
 Measured on v0.5 (this machine, 22 GB clean game, page cache smaller than the data): a cold publish read 10-17 s
 (v0.4.1: 21 s); memory-mapped hashing was slower (25-32 s) and was dropped. Binary 9.5 MB (v0.4.1: 26 MB), same
 speed (size-optimized build, hashing/unpacking/crypto at full optimization).
+
+### The player's own art BSAs (2026-12-03)
+
+Several friends were asked for ~12 GB, about all of `Skyrim - *.bsa`, and the cause is not proven (a
+v0.10 → v0.11 kept/ sweep, or BSAs that differ from the host's byte for byte). Either way, demanding an exact
+match there was too strict. Co-op needs the same exe, .esm files, Interface and Shaders (they follow the game
+build), and the same Creation Club content; the textures, meshes and sounds BSAs (11.35 GB of a 1.6 game) only
+look and sound different. So a player's own differing art BSA stays (listed by the check as "yours", with both
+hashes under `--files`); `host_bsas` in the settings takes the host's instead. A missing one always comes.
+Turning it on while the pack is on updates in place (the player's go to the backup); turning it off keeps the
+host's until disable.
 
 ## Later
 

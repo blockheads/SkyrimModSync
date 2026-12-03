@@ -200,6 +200,7 @@ fn world() -> World {
         root: f.join("game"),
         local: f.join("local"),
         documents: f.join("docs"),
+        host_bsas: false,
     };
     let pack = Arc::new(Mutex::new(vec![]));
     let api = fake_api(pack.clone());
@@ -461,7 +462,8 @@ fn without_a_key_nexus_mods_come_from_the_host() {
 
 #[test]
 fn game_bsas_and_cc_plugins_missing_or_another_version_come_from_the_host_and_go_back_on_unload() {
-    let w = world();
+    let mut w = world();
+    w.friend.host_bsas = true;
     write(&w.root, "game/Data/Skyrim - Textures0.bsa", b"textures-1.7");
     write(&w.root, "game/Data/ccBGSSSE001-Fish.bsa", b"fish");
     write(&w.root, "game/Data/ccBGSSSE001-Fish.esm", b"fish-plugin");
@@ -524,7 +526,8 @@ fn check_lists_what_is_out_of_sync_and_downloads_nothing() {
     assert_eq!((from("A"), from("B")), (Some("nexus"), Some("host")));
     assert_eq!(c.mods.iter().find(|m| m.name == "B").unwrap().files, 3);
     let state = |p: &str| c.game_files.iter().find(|f| f.path == p).map(|f| f.state);
-    assert_eq!(state("Data/Skyrim - Textures0.bsa"), Some("different"));
+    // The friend's own textures BSA differs: listed, kept, nothing to download for it.
+    assert_eq!(state("Data/Skyrim - Textures0.bsa"), None);
     assert_eq!(state("Data/ccBGSSSE001-Fish.esm"), Some("missing"));
     // Every path, the totals, and for a different game file both hashes.
     let b = c.mods.iter().find(|m| m.name == "B").unwrap();
@@ -539,10 +542,11 @@ fn check_lists_what_is_out_of_sync_and_downloads_nothing() {
         + c.mods.iter().map(|m| m.bytes).sum::<u64>();
     assert_eq!(c.bytes, sizes);
     let tex = c
-        .game_files
+        .yours
         .iter()
         .find(|f| f.path == "Data/Skyrim - Textures0.bsa")
         .unwrap();
+    assert_eq!(tex.state, "yours");
     assert_eq!(tex.host_hash, hash_of(b"textures-1.7"));
     assert_eq!(
         tex.your_hash.as_deref(),
@@ -571,6 +575,67 @@ fn check_lists_what_is_out_of_sync_and_downloads_nothing() {
     stop.store(true, Ordering::Relaxed);
     let c = sync::check(&pack, &w.friend, &w.store()).unwrap();
     assert!(!c.needs_download(), "synced: nothing left to get");
+}
+
+#[test]
+fn a_friends_own_art_bsas_that_differ_stay_theirs_and_the_rest_must_match() {
+    let mut w = world();
+    write(&w.root, "game/Data/Skyrim - Textures0.bsa", b"textures-1.7");
+    write(&w.root, "game/Data/Skyrim - Meshes0.bsa", b"meshes-1.7");
+    write(
+        &w.root,
+        "game/Data/Skyrim - Interface.bsa",
+        b"interface-1.7",
+    );
+    write(
+        &w.friend.root,
+        "Data/Skyrim - Textures0.bsa",
+        b"textures-1.6",
+    );
+    write(&w.friend.root, "Data/Skyrim - Meshes0.bsa", b"meshes-1.6");
+    write(
+        &w.friend.root,
+        "Data/Skyrim - Interface.bsa",
+        b"interface-1.6",
+    );
+    let before = w.friend_tree();
+    w.publish();
+    let net = w.net(Some("friend"));
+    let pack = sync::fetch_pack("github:fake/pack", &net, None).unwrap();
+    let c = sync::check(&pack, &w.friend, &w.store()).unwrap();
+    let mut yours: Vec<&str> = c.yours.iter().map(|f| f.path.as_str()).collect();
+    yours.sort();
+    assert_eq!(
+        yours,
+        ["Data/Skyrim - Meshes0.bsa", "Data/Skyrim - Textures0.bsa"]
+    );
+    let game: Vec<(&str, &str)> = c
+        .game_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.state))
+        .collect();
+    assert_eq!(game, [("Data/Skyrim - Interface.bsa", "different")]);
+
+    let (addr, stop) = w.serve();
+    let synced = w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(synced["host_files"], 4, "B's 3 files and the Interface BSA");
+    w.load();
+    assert_eq!(w.read("Data/Skyrim - Textures0.bsa"), b"textures-1.6");
+    assert_eq!(w.read("Data/Skyrim - Meshes0.bsa"), b"meshes-1.6");
+    assert_eq!(w.read("Data/Skyrim - Interface.bsa"), b"interface-1.7");
+
+    // Asking for the host's while the pack is on: an update takes them, unload gives theirs back.
+    w.friend.host_bsas = true;
+    let (addr, stop) = w.serve();
+    let synced = w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(synced["host_files"], 2, "the two art BSAs");
+    w.load();
+    assert_eq!(w.read("Data/Skyrim - Textures0.bsa"), b"textures-1.7");
+    assert_eq!(w.read("Data/Skyrim - Meshes0.bsa"), b"meshes-1.7");
+    deploy::unload(&w.friend).unwrap();
+    assert_eq!(w.friend_tree(), before, "the friend's game is as it was");
 }
 
 #[test]
@@ -675,6 +740,7 @@ fn the_host_plays_its_own_pack_from_its_own_files() {
         root: w.root.join("game"),
         local: w.root.join("host-local"),
         documents: w.root.join("host-docs"),
+        host_bsas: false,
     };
     let before = tree(&[&game.root]);
     let st = Store::open(&w.root.join("host-store")).unwrap();
@@ -984,6 +1050,7 @@ fn rig() -> Rig {
             root: r.join("game"),
             local: r.join("local"),
             documents: r.join("docs"),
+            host_bsas: false,
         },
         store: Store::open(&r.join("store")).unwrap(),
         _dir: dir,
@@ -1959,6 +2026,7 @@ fn a_friend_on_the_steam_version_gets_a_downgraded_file_as_a_small_patch() {
         root: f.join("game"),
         local: f.join("local"),
         documents: f.join("docs"),
+        host_bsas: false,
     };
     let store = Store::open(&f.join("store")).unwrap();
     let net = Net::with("http://127.0.0.1:1", "http://127.0.0.1:1", false, None).unwrap();
@@ -2006,6 +2074,7 @@ fn a_converted_pack_syncs_from_the_hosts_archives_and_loads_the_vortex_files() {
         root: f.join("game"),
         local: f.join("local"),
         documents: f.join("docs"),
+        host_bsas: false,
     };
     let store = Store::open(&f.join("store")).unwrap();
     let net = Net::new(None).unwrap();
@@ -2056,6 +2125,7 @@ fn real_vortex_pack_enables_into_a_clean_copy() {
         root: dir.join("game"),
         local: dir.join("local"),
         documents: dir.join("docs"),
+        host_bsas: false,
     };
     let store = Store::open(&dir.join("store")).unwrap();
     let mut times = serde_json::Map::new();

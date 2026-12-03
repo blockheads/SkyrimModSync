@@ -39,6 +39,9 @@ pub struct Settings {
     /// The most to download, in MB a second (megabytes, not megabits); 0 or absent for no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit: Option<f64>,
+    /// Download the host's texture, mesh and sound BSAs where yours differ (default: keep yours).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_bsas: Option<bool>,
 }
 impl Settings {
     /// The download speed limit in bytes a second; 0 for none.

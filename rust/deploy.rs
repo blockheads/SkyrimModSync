@@ -38,6 +38,8 @@ pub struct Game {
     pub local: PathBuf,
     /// Documents/My Games/Skyrim Special Edition.
     pub documents: PathBuf,
+    /// Take the host's art BSAs where the player's own differ (`rules::yours_will_do`).
+    pub host_bsas: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -128,6 +130,8 @@ pub struct Plan {
     pub changed: Vec<String>,
     /// Those paths' contents in the game: folded path -> BLAKE3.
     pub theirs: HashMap<String, String>,
+    /// The player's own art BSAs that differ from the host's and stay (not `Game::host_bsas`).
+    pub yours: Vec<String>,
     /// Config files the player changed where the pack changed too: theirs stays, the pack's goes beside
     /// it as `<name>.sms-new`.
     pub conflicts: Vec<String>,
@@ -304,8 +308,12 @@ pub fn plan(
         match same.get(key.as_str()) {
             Some(true) => continue,
             Some(false) => {
-                plan.changed.push(e.path.clone());
                 plan.theirs.insert(key.clone(), disk[key.as_str()].clone());
+                if !game.host_bsas && rules::yours_will_do(&e.path) {
+                    plan.yours.push(e.path.clone());
+                    continue;
+                }
+                plan.changed.push(e.path.clone());
             }
             None if back.contains_key(&key) => continue,
             None => {}
@@ -424,7 +432,8 @@ pub fn plan(
         over.insert(key);
     }
     for (key, is_same) in &same {
-        if *is_same && !over.contains(*key) {
+        let yours = plan.yours.iter().any(|p| fold(p) == *key);
+        if (*is_same || yours) && !over.contains(*key) {
             plan.ops.push(Op::Same {
                 path: index[*key].clone(),
             });

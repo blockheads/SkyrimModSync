@@ -109,7 +109,7 @@ pub struct ModChange {
 pub struct GameFile {
     pub path: String,
     pub bytes: u64,
-    /// "missing" or "different" (another version).
+    /// "missing", "different" (another version) or "yours" (differs, and the player keeps theirs).
     pub state: &'static str,
     /// BLAKE3 of the host's copy, and of the player's when it differs.
     pub host_hash: String,
@@ -123,6 +123,9 @@ pub struct Check {
     pub pack: String,
     pub mods: Vec<ModChange>,
     pub game_files: Vec<GameFile>,
+    /// The player's own art BSAs that differ from the host's and stay, downloading nothing
+    /// (`sms setup --host-bsas true` takes the host's).
+    pub yours: Vec<GameFile>,
     /// Every file to sync (mods and game files) and their size.
     pub files: usize,
     pub bytes: u64,
@@ -224,8 +227,21 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
             _ => None,
         })
         .collect();
+    let yours = plan
+        .yours
+        .iter()
+        .filter_map(|p| pack.files.iter().find(|e| &e.path == p))
+        .map(|e| GameFile {
+            path: e.path.clone(),
+            bytes: e.size,
+            state: "yours",
+            host_hash: e.hash.clone(),
+            your_hash: plan.theirs.get(&files::fold(&e.path)).cloned(),
+        })
+        .collect();
     Ok(Check {
         pack: pack.name.clone(),
+        yours,
         files: plan.missing.len(),
         bytes: plan.missing.iter().map(|e| e.size).sum(),
         mods,

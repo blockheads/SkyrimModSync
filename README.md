@@ -12,7 +12,8 @@ turn it off afterwards to get their own game back.
    have one. Paste the pack code your host gave you and press **Check**.
 3. It lists what your game lacks (how many files and how big, per mod; game files from the host, saying
    which of yours differ; your own mods it sets aside while the pack is on). Tick **Every file** before
-   Check to see each path. **Download and enable** gets it and turns the pack on, saying each step as it goes
+   Check to see each path. Your own texture, mesh and sound BSAs stay yours even when they differ from the
+   host's (Check lists them); tick **Host's BSAs** to download the host's instead. **Download and enable** gets it and turns the pack on, saying each step as it goes
    (downloads show their speed and time left; **Cancel** stops, keeping what finished).
 4. Start Skyrim from Steam (SKSE starts with it). If the host's game is another version than yours (a
    downgraded one, say), enable puts the host's game files in and disable puts yours back.
@@ -112,15 +113,16 @@ next to the list. Nothing arrives without your yes.
   `SMS_NO_UPDATE=1` turns the check off).
 - `sms check [code]` lists what is out of sync without downloading; `--files` (also on `sms enable`)
   lists every path, and for game files the host's hash and yours. `--json` always includes them.
-- Game files that differ from the host's come from the host, and can be most of the game (another
-  Skyrim version, edition or language). The check says so; Steam's "Verify integrity of game files"
-  makes yours Steam's again.
+- Game files that differ from the host's come from the host (another Skyrim version or edition). The
+  big art BSAs (`Skyrim - Textures*`, `Meshes*`, `Sounds`, over 11 GB) are the exception: if yours differ
+  you keep them and the check lists them; `sms setup --host-bsas true` downloads the host's instead (missing
+  ones always come). Steam's "Verify integrity of game files" makes yours Steam's again.
 - `sms status` shows what is set up and enabled; `sms clean` frees space from old versions; `sms clean --downloads` also deletes the downloaded archives once they are unpacked.
 - `sms setup --speed-limit 5` keeps downloads under 5 MB a second (0 for no limit); `--downloads` and
   `--unpacks` set how many mods download and unpack at once. The window's Setup has the same three. All three can change while a download runs (the window's fields,
   or `sms setup ...` in another terminal): it follows within a second.
 - Everyone needs the same Skyrim version and edition (Anniversary content included or not). Game `.bsa`
-  files and Creation Club plugins (`cc*.esm`/`.esl`, `_ResourcePack.esl`, and `Skyrim.ccc`, which lists them) are the
+  files (the art ones only when missing or with `--host-bsas true`) and Creation Club plugins (`cc*.esm`/`.esl`, `_ResourcePack.esl`, and `Skyrim.ccc`, which lists them) are the
   exception: a friend missing
   one, or with another version, gets the host's while the pack is on (`sms host` running), and their own back
   on `sms disable`. Each player keeps their own language: the game's text is in every language

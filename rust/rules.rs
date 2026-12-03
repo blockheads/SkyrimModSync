@@ -39,6 +39,15 @@ pub fn host_sends(path: &str) -> bool {
     protected(path) && !["steam_api64.dll", "bink2w64.dll"].contains(&fold(path).as_str())
 }
 
+/// The game's art BSAs (textures, meshes, sounds): a friend's own copy that differs from the host's
+/// stays theirs unless they ask for the host's (`Game::host_bsas`). Missing ones still come.
+pub fn yours_will_do(path: &str) -> bool {
+    let n = fold(path);
+    ["textures", "meshes", "sounds"]
+        .iter()
+        .any(|k| n.starts_with(&format!("data/skyrim - {k}")) && n.ends_with(".bsa"))
+}
+
 /// Game executables and the launcher slot: no pack source may name one (except SkyrimSE.exe as base).
 /// Covers saved copies such as SkyrimSE_1.6.1170.exe.
 pub fn executable(path: &str) -> bool {
@@ -134,6 +143,28 @@ mod tests {
         assert!(protected("SkyrimSE.exe"));
         assert!(!protected("Data/SkyrimCoopStart.esp"));
         assert!(!protected("skse64_loader.exe"));
+    }
+    #[test]
+    fn only_the_art_bsas_may_stay_the_players_own() {
+        for p in [
+            "Data/Skyrim - Textures0.bsa",
+            "data/skyrim - textures8.BSA",
+            "Data/Skyrim - Meshes1.bsa",
+            "Data/Skyrim - Sounds.bsa",
+        ] {
+            assert!(yours_will_do(p), "{p}");
+        }
+        for p in [
+            "Data/Skyrim - Interface.bsa",
+            "Data/Skyrim - Shaders.bsa",
+            "Data/Skyrim - Animations.bsa",
+            "Data/Skyrim.esm",
+            "Data/ccBGSSSE001-Fish.bsa",
+            "SkyrimSE.exe",
+            "Data/textures/x.dds",
+        ] {
+            assert!(!yours_will_do(p), "{p}");
+        }
     }
     #[test]
     fn the_voice_bsa_stays_the_players_own() {
