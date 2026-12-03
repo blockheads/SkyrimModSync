@@ -30,10 +30,19 @@ jobs:
           [[ "${{ matrix.target }}" == *windows* ]] && src="$src.exe"
           cp "$src" "${{ matrix.name }}"
           "./${{ matrix.name }}" --version
+      # Linux: also an AppImage (one file to double-click), built from the same binary. The runtime is
+      # AppImage/type2-runtime's, pinned by hash; the plain binary stays for terminals and its own updates.
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y squashfs-tools
+          curl -sSLo runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64
+          echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  runtime" | sha256sum -c
+          packaging/linux/appimage.sh "${{ matrix.name }}" runtime "${{ matrix.name }}.AppImage"
+          APPIMAGE_EXTRACT_AND_RUN=1 "./${{ matrix.name }}.AppImage" --version
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.name }}
+          path: ${{ matrix.name }}*
   release:
     needs: build
     if: startsWith(github.ref, 'refs/tags/')
@@ -47,6 +56,6 @@ jobs:
       - run: >
           gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY"
           --title "SkyrimModSync $GITHUB_REF_NAME"
-          --notes "Download the sms binary for your system (Windows: sms-windows-x86_64.exe). SHA256SUMS lists their hashes. See the README for host and friend steps."
+          --notes "Download the one for your system: Windows sms-windows-x86_64.exe, Linux sms-linux-x86_64.AppImage (the plain sms-linux-x86_64 binary is for terminals). SHA256SUMS lists their hashes. See the README for host and friend steps."
         env:
           GH_TOKEN: ${{ github.token }}

@@ -28,6 +28,18 @@ Decisions (2026-11-25):
   out-of-sync list), Download and enable, Disable, Cancel while busy. It shows the same lines the terminal
   prints (each step, download progress with speed and time left, the result), one for one. Hosts and
   scripts use the CLI, `--json` everywhere. Linux and Windows releases.
+- **Linux players get an AppImage** (v0.12, 2026-12-03): `sms-linux-x86_64.AppImage`, one file to
+  double-click like the Windows .exe. AppRun is sms itself (no bundled libraries: X11, Wayland,
+  xkbcommon and GL are loaded at run time, as the plain binary always did, so it links only glibc);
+  built from the release binary with mksquashfs and AppImage's own runtime, pinned by hash. With no
+  command and no terminal on stdin the window opens when there is a desktop (`DISPLAY` or
+  `WAYLAND_DISPLAY`); otherwise the CLI runs as before (ssh, cron, pipes). X11 (XWayland on a Wayland
+  desktop) is preferred, the window tested there; native Wayland only without it. The program's own
+  file is `$APPIMAGE`, not the binary in the read-only mount: the game folder beside it, the default
+  mod list beside it, the update's target and the relaunch after it. `$APPIMAGE` counts only when the
+  running binary is inside `$APPDIR`: an AppImage terminal (Ghostty) passes both on to every shell,
+  and a plain sms run there would otherwise update over the terminal. The plain binary stays in the
+  release for terminals and for its own updates.
 - **General**: codes and links travel between friends; no catalogue, no mod content shipped.
 - **RAR read in-process** (the `unrar` crate, RARLAB's unRAR source): Nexus mods shipped as .rar work like
   zip/7z for everyone. unRAR's license allows extraction only and is not GPL-compatible as such; accepted
@@ -35,7 +47,8 @@ Decisions (2026-11-25):
 - **Reports gated on both sides** (v0.10): friends see and confirm what they send; the host accepts each
   offer at its terminal. Anyone with the pack code may offer; only a yes writes anything.
 - **Self-update** (v0.10): the newest GitHub release, checked at every start (v0.10.1; once a day before); asked first; the binary is
-  checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside).
+  checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside; an
+  AppImage replaces its AppImage file with the release's AppImage, the running copy keeps its mount).
 - **The player's settings outlive the pack** (v0.11, for a 175,000-file pack kept on for months): config
   files the pack placed follow dpkg's conffile rule; `Data/` files the game makes while the pack is on
   stay, and leave and come back with it; the same pack enabled again while on is updated in place.
@@ -212,4 +225,7 @@ Playing a converted pack, a friend syncing one from Nexus or `sms host --publish
 on Windows (double-click detection, closing the console), keep/update in place (v0.11) on a real large pack
 or on Windows (tested on fake games on Linux only). Tested in v0.7: the double-click flow on a fake game, P2P
 through iroh's public relays (same machine), the real gist upload; in v0.8 the window on Linux (X11, fake game:
-check, enable, disable).
+check, enable, disable). Tested in v0.12: the AppImage under Xvfb with no terminal (the window opens,
+the game folder found beside the AppImage), its CLI, its update swap on a temp file; not tested: native
+Wayland (no headless compositor here; the backend choice is unit-tested), a real update of an AppImage from a
+release, file managers that start programs with a terminal on stdin.
