@@ -9,12 +9,65 @@ use std::{
 };
 
 const REPO: &str = "blockheads/SkyrimModSync";
-/// The release asset for this system.
+/// The release asset for this system: an AppImage updates to the AppImage.
 pub fn asset_name() -> &'static str {
-    if cfg!(windows) {
-        "sms-windows-x86_64.exe"
-    } else {
-        "sms-linux-x86_64"
+    asset_for(cfg!(windows), appimage().is_some())
+}
+
+fn asset_for(windows: bool, appimage: bool) -> &'static str {
+    match (windows, appimage) {
+        (true, _) => "sms-windows-x86_64.exe",
+        (false, true) => "sms-linux-x86_64.AppImage",
+        (false, false) => "sms-linux-x86_64",
+    }
+}
+
+/// The AppImage this program runs from, as its runtime says (`$APPIMAGE`, mounted at `$APPDIR`).
+fn appimage() -> Option<PathBuf> {
+    let dir = std::env::var_os("APPDIR")?;
+    let dir = std::fs::canonicalize(&dir).map_or(dir, |d| d.into_os_string());
+    appimage_from(
+        std::env::var_os("APPIMAGE"),
+        Some(dir),
+        &std::env::current_exe().ok()?,
+    )
+}
+
+/// Only when this program sits in the mount: programs started from another AppImage (a terminal)
+/// inherit its variables.
+fn appimage_from(
+    image: Option<std::ffi::OsString>,
+    dir: Option<std::ffi::OsString>,
+    exe: &Path,
+) -> Option<PathBuf> {
+    let (image, dir) = (PathBuf::from(image?), PathBuf::from(dir?));
+    (image.is_absolute() && dir.is_absolute() && exe.starts_with(&dir)).then_some(image)
+}
+
+/// Whether the AppImage was started with `--appimage-extract-and-run` (no FUSE): its runtime
+/// unpacks it to `appimage_extracted_<hash>` and passes the mode on to nothing.
+fn extracted(appdir: &Path) -> bool {
+    appdir
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().starts_with("appimage_extracted_"))
+}
+
+/// The command that starts the program again after an update, the same way it was started.
+pub fn relaunch() -> std::io::Result<std::process::Command> {
+    let mut command = std::process::Command::new(program()?);
+    let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+    if appimage().is_some() && appdir.is_some_and(|d| extracted(&d)) {
+        command.env("APPIMAGE_EXTRACT_AND_RUN", "1");
+    }
+    Ok(command)
+}
+
+/// The file the person started: the AppImage itself (the running binary sits in its read-only
+/// mount), else this program. Updates replace it; its folder is where sms looks for the game.
+pub fn program() -> std::io::Result<PathBuf> {
+    match appimage() {
+        Some(p) => Ok(p),
+        None => std::env::current_exe(),
     }
 }
 
@@ -237,7 +290,7 @@ pub fn install(release: &Release, relaunch: bool) -> Result<Replaced> {
     let binary = c.get(&release.binary).send()?.error_for_status()?.bytes()?;
     let sums = c.get(&release.sums).send()?.error_for_status()?.text()?;
     verify(&binary, &sums, asset_name())?;
-    let replaced = replace(&std::env::current_exe()?, &binary, relaunch)?;
+    let replaced = replace(&program()?, &binary, relaunch)?;
     let text = match replaced {
         Replaced::Now => format!("Updated to sms {}.", release.version),
         Replaced::AfterExit => format!(
@@ -255,7 +308,7 @@ pub fn install(release: &Release, relaunch: bool) -> Result<Replaced> {
 
 /// The previous binary left by an update on Windows.
 pub fn tidy() {
-    if let Ok(exe) = std::env::current_exe() {
+    if let Ok(exe) = program() {
         let _ = std::fs::remove_file(old_path(&exe));
     }
 }
@@ -269,6 +322,53 @@ mod tests {
         assert!(newer("v1.0.0", "0.99.0"));
         assert!(!newer("0.9.0", "0.9.0"));
         assert!(!newer("0.8.9", "0.9.0"));
+    }
+    #[test]
+    fn each_system_updates_from_its_own_asset() {
+        assert_eq!(asset_for(false, true), "sms-linux-x86_64.AppImage");
+        assert_eq!(asset_for(false, false), "sms-linux-x86_64");
+        assert_eq!(asset_for(true, false), "sms-windows-x86_64.exe");
+    }
+    #[test]
+    fn an_appimage_run_without_fuse_starts_again_without_fuse() {
+        let tmp = Path::new("/tmp");
+        assert!(extracted(&tmp.join("appimage_extracted_c8de469e")));
+        assert!(!extracted(&tmp.join(".mount_sms.AppIFBDEIe")));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn an_appimage_updates_itself_from_the_appimage_asset() {
+        let mount = || Some("/tmp/.mount_sms1".into());
+        let inside = Path::new("/tmp/.mount_sms1/usr/bin/sms");
+        assert_eq!(
+            appimage_from(Some("/home/a/Apps/sms.AppImage".into()), mount(), inside),
+            Some(PathBuf::from("/home/a/Apps/sms.AppImage"))
+        );
+        // A terminal that is itself an AppImage passes its variables on to a plain sms run in it.
+        assert_eq!(
+            appimage_from(
+                Some("/opt/Ghostty.AppImage".into()),
+                Some("/tmp/.mount_Ghost1".into()),
+                Path::new("/home/a/bin/sms")
+            ),
+            None
+        );
+        assert_eq!(appimage_from(Some("".into()), mount(), inside), None);
+        assert_eq!(
+            appimage_from(Some("sms.AppImage".into()), mount(), inside),
+            None
+        );
+        assert_eq!(appimage_from(None, mount(), inside), None);
+        assert_eq!(
+            appimage_from(Some("/a/sms.AppImage".into()), None, inside),
+            None
+        );
+        // Replaced as any program: the running copy keeps its mount, the file is the new one.
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("sms-linux-x86_64.AppImage");
+        std::fs::write(&image, b"old image").unwrap();
+        assert_eq!(replace(&image, b"new image", true).unwrap(), Replaced::Now);
+        assert_eq!(std::fs::read(&image).unwrap(), b"new image");
     }
     #[test]
     fn a_checked_binary_replaces_the_program() {

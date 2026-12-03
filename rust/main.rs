@@ -262,7 +262,7 @@ const NO_KEY: &str = "Without a Premium Nexus key every mod comes from the host,
 
 /// The folder this program sits in, when it is a Skyrim folder.
 fn beside_game() -> Option<PathBuf> {
-    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let dir = update::program().ok()?.parent()?.to_path_buf();
     dir.join("SkyrimSE.exe").is_file().then_some(dir)
 }
 
@@ -740,7 +740,7 @@ fn guided(interactive: bool) -> Result<Value> {
 /// The mod list `sms host` reads by default.
 fn default_list() -> Result<PathBuf> {
     let here = PathBuf::from("modlist.json");
-    let beside = std::env::current_exe()
+    let beside = update::program()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join("modlist.json")));
     std::iter::once(here)
@@ -931,7 +931,8 @@ fn offer_update(command: &Option<Command>) -> Option<ExitCode> {
         }
         Ok(update::Replaced::Now) => {}
     }
-    let status = std::process::Command::new(std::env::current_exe().ok()?)
+    let status = update::relaunch()
+        .ok()?
         .args(std::env::args_os().skip(1))
         .env("SMS_NO_UPDATE", "1")
         .status()
@@ -1459,7 +1460,7 @@ fn pause() {
 }
 
 /// Started from a file manager rather than a terminal: Windows gives the program a console of its own
-/// (closed here, the window replaces it); elsewhere there is no terminal at all.
+/// (closed here, the window replaces it); elsewhere there is no terminal, and a desktop to open on.
 fn double_clicked() -> bool {
     #[cfg(windows)]
     {
@@ -1475,8 +1476,19 @@ fn double_clicked() -> bool {
     }
     #[cfg(not(windows))]
     {
-        !io::stdin().is_terminal()
+        let set = |v: &str| std::env::var_os(v).is_some_and(|v| !v.is_empty());
+        opens_window(
+            io::stdin().is_terminal(),
+            set("DISPLAY") || set("WAYLAND_DISPLAY"),
+        )
     }
+}
+
+/// Linux and the rest: no terminal and a desktop session. Without a desktop (ssh, cron, a pipe on
+/// a server) the command line runs as before.
+#[cfg_attr(windows, allow(dead_code))]
+fn opens_window(terminal: bool, desktop: bool) -> bool {
+    !terminal && desktop
 }
 
 fn main() -> ExitCode {
@@ -1527,4 +1539,16 @@ fn main() -> ExitCode {
         pause();
     }
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn no_terminal_on_a_desktop_opens_the_window() {
+        assert!(opens_window(false, true));
+        assert!(!opens_window(true, true));
+        assert!(!opens_window(false, false));
+        assert!(!opens_window(true, false));
+    }
 }

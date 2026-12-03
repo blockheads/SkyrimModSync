@@ -65,6 +65,17 @@ pub fn run() -> Result<serde_json::Value> {
             .with_inner_size([640.0, 560.0]),
         ..Default::default()
     };
+    #[cfg(target_os = "linux")]
+    let options = {
+        let mut options = options;
+        let set = |v: &str| std::env::var_os(v).is_some_and(|v| !v.is_empty());
+        if prefers_x11(set("DISPLAY"), set("WAYLAND_DISPLAY")) {
+            options.event_loop_builder = Some(Box::new(|b| {
+                winit::platform::x11::EventLoopBuilderExtX11::with_x11(b);
+            }));
+        }
+        options
+    };
     eframe::run_native(
         "SkyrimModSync",
         options,
@@ -72,6 +83,12 @@ pub fn run() -> Result<serde_json::Value> {
     )
     .map_err(|e| skyrim_mod_sync::Error::new("gui", format!("The window could not open ({e}).")))?;
     Ok(serde_json::json!({"state": "closed"}))
+}
+
+/// X11 (XWayland on a Wayland desktop) wherever there is one; Wayland itself only without it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn prefers_x11(display: bool, wayland: bool) -> bool {
+    display || !wayland
 }
 
 fn is_enabled(s: &Settings) -> bool {
@@ -282,7 +299,7 @@ impl App {
         self.start(ctx, "Updating sms...", move |_, _| {
             // Swapped after this window closes: the helper starts the new sms itself.
             if update::install(&release, true)? == update::Replaced::Now {
-                std::process::Command::new(std::env::current_exe()?)
+                update::relaunch()?
                     .args(std::env::args_os().skip(1))
                     .spawn()?;
             }
@@ -615,5 +632,16 @@ fn tree(ui: &mut egui::Ui, c: &Check, keep: &mut BTreeSet<String>) {
                     }
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn x11_first_wayland_without_it() {
+        use super::prefers_x11;
+        assert!(prefers_x11(true, true));
+        assert!(prefers_x11(true, false));
+        assert!(!prefers_x11(false, true));
     }
 }

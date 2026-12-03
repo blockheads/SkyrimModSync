@@ -6,8 +6,10 @@ turn it off afterwards to get their own game back.
 ## Play
 
 1. Download `sms` from the [latest release](https://github.com/blockheads/SkyrimModSync/releases/latest)
-   (Windows: `sms-windows-x86_64.exe`; Linux: `sms-linux-x86_64`, then `chmod +x` it) and put it in your
-   Skyrim folder (the one with `SkyrimSE.exe`).
+   (Windows: `sms-windows-x86_64.exe`; Linux: `sms-linux-x86_64.AppImage`) and put it in your Skyrim
+   folder (the one with `SkyrimSE.exe`; on Linux, Steam's `steamapps/common/Skyrim Special Edition`).
+   On Linux, mark it executable once: right-click → Properties → "Allow executing as program", or
+   `chmod +x sms-linux-x86_64.AppImage`.
 2. Double-click it: a window opens. Under **Setup**, check the folders and add your Nexus API key if you
    have one. Paste the pack code your host gave you and press **Check**.
 3. It lists what your game lacks (how many files and how big, per mod; game files from the host, saying
@@ -28,6 +30,11 @@ Check to get the host's newest pack.
 
 From a terminal, `sms` asks the same questions as text and prints the same lines as the window: it lists
 what is out of sync and asks before downloading (`sms enable <code>`; `--yes` skips the question). `sms gui` opens the window on any system.
+
+On Linux the AppImage is the same program: `./sms-linux-x86_64.AppImage check` runs a command, and with
+no command it opens the window when started from the desktop (no terminal; X11 or Wayland). It needs
+FUSE, as every AppImage does; without it, run it with `--appimage-extract-and-run`. The plain
+`sms-linux-x86_64` binary is the same without the AppImage wrapper, for terminals and servers.
 
 A Premium Nexus key downloads Nexus mods from Nexus; without one, mods come from the host, who must have
 `sms host` running while you sync.
@@ -111,7 +118,8 @@ next to the list. Nothing arrives without your yes.
 ## Good to know
 
 - sms checks for a newer release every time it starts and asks before updating (`sms update` any time;
-  `SMS_NO_UPDATE=1` turns the check off).
+  `SMS_NO_UPDATE=1` turns the check off). The Linux AppImage updates the AppImage file itself (its
+  folder must be writable).
 - `sms check [code]` lists what is out of sync without downloading; `--files` (also on `sms enable`)
   lists every path, and for game files the host's hash and yours. `--json` always includes them.
 - Game files that differ from the host's come from the host, and can be most of the game (another
