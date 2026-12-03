@@ -54,6 +54,8 @@ pack  = files {path, size, blake3, from} + plugins + loadorder + ini + host id
 players: sms (no command; setup on the first run) → pack code (gist id or link)
          → fetch pack → list what is out of sync, ask → sync, enable → Play in Steam → sms disable
          (`sms check` lists only; `--yes` skips the question; the host's own sync never asks)
+the list: files and bytes in all, per mod (count, size, where from, every path), game files from the
+  host (missing / different, the host's hash and the player's); `--files` / Every file prints each path
 ```
 
 ## 1. The mod list (`list.rs`)
@@ -187,6 +189,11 @@ game-made: at first enable every Data/ file the pack doesn't name is the friend'
   on, Data/ files nobody placed or set aside can only be the game's (or the player's while playing):
   disable moves them, and changed configs, to kept/ (a set-aside path only once its own file is in
   the backup, so a cut-short enable keeps nothing of the friend's); empty folders they leave go
+journals from v0.10 (a bare op list) name no Same file: unload sweeps nothing from Data/ for them, and
+  an update makes the pack paths they don't name Same. Licensed files (rules::protected) are never the
+  game's: never swept, never adopted (v0.11.0-0.11.3 swept a v0.10 friend's own BSAs and .esm files
+  into kept/, and the next enable asked the host for ~12 GB of them, 2026-12-02); a pack file kept/ holds
+  with the pack's hash comes back (Keep, journaled Same) instead of downloading
 enable of the same pack: kept game files → Keep; kept configs → the rule above with P from kept.json;
   a kept file the pack now ships: config → conflict, other → the pack's; kept/ removed once loaded
 update in place (enable, same pack name, loaded): plan = only differences, steps

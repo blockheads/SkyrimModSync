@@ -76,6 +76,10 @@ pub enum Op {
 pub struct Journal {
     pub pack: String,
     pub ops: Vec<Op>,
+    /// Read from v0.10's bare list: it names no `Same` file, so a pack file it does not name may be
+    /// the friend's own.
+    #[serde(skip)]
+    pub legacy: bool,
 }
 
 #[derive(Serialize)]
@@ -122,6 +126,8 @@ pub struct Plan {
     pub differs: Vec<String>,
     /// Pack paths the game has with other contents (the rest it lacks or already matches).
     pub changed: Vec<String>,
+    /// Those paths' contents in the game: folded path -> BLAKE3.
+    pub theirs: HashMap<String, String>,
     /// Config files the player changed where the pack changed too: theirs stays, the pack's goes beside
     /// it as `<name>.sms-new`.
     pub conflicts: Vec<String>,
@@ -204,6 +210,7 @@ impl Game {
             Stored::Old(ops) => Journal {
                 pack: fs::read_to_string(self.dir().join("loaded")).unwrap_or_default(),
                 ops: ops.into_iter().map(upgrade).collect(),
+                legacy: true,
             },
         }))
     }
@@ -291,11 +298,16 @@ pub fn plan(
 
     let mut plan = Plan::default();
     let mut places = vec![];
+    let back = kept_pack_files(pack, game, cache, &wanted, &index)?;
     for e in &pack.files {
         let key = fold(&e.path);
         match same.get(key.as_str()) {
             Some(true) => continue,
-            Some(false) => plan.changed.push(e.path.clone()),
+            Some(false) => {
+                plan.changed.push(e.path.clone());
+                plan.theirs.insert(key.clone(), disk[key.as_str()].clone());
+            }
+            None if back.contains_key(&key) => continue,
             None => {}
         }
         match (&e.from, source(e)) {
@@ -335,6 +347,12 @@ pub fn plan(
     }
     for (rel, file) in files::walk(&kept_dir.join("files"))? {
         let key = fold(&rel);
+        if back.contains_key(&key) {
+            // The friend's own copy of a pack file (an earlier unload swept it): back, and theirs.
+            plan.ops.push(Op::Same { path: rel.clone() });
+            keep.push((rel, file));
+            continue;
+        }
         match wanted.get(&key) {
             None if key.starts_with("data/") && !rules::stays(&rel) => keep.push((rel, file)),
             // Theirs, unless it is the pack's version now. The pack changed it since (or ships a file
@@ -446,6 +464,32 @@ pub fn plan(
     plan.ops
         .extend(settings(pack, game, &|dir, name| files::find(dir, name))?);
     Ok(plan)
+}
+
+/// Pack files (not configs) the game lacks whose copy in `kept/<pack>/` has the pack's contents: folded
+/// path -> that copy. Unload before v0.11.4 swept the friend's own game files there.
+fn kept_pack_files(
+    pack: &Pack,
+    game: &Game,
+    cache: &mut hash::Cache,
+    wanted: &HashMap<String, &Entry>,
+    index: &HashMap<String, String>,
+) -> Result<HashMap<String, PathBuf>> {
+    if game.state() == State::Loaded(pack.name.clone()) {
+        return Ok(HashMap::new());
+    }
+    let found: Vec<(String, PathBuf)> = files::walk(&game.kept(&pack.name).join("files"))?
+        .into_iter()
+        .map(|(rel, file)| (fold(&rel), file))
+        .filter(|(k, _)| wanted.contains_key(k) && !index.contains_key(k) && !is_config(k))
+        .collect();
+    let paths: Vec<PathBuf> = found.iter().map(|(_, f)| f.clone()).collect();
+    Ok(found
+        .into_iter()
+        .zip(cache.many(&paths)?)
+        .filter(|((k, _), (_, h))| *h == wanted[k].hash)
+        .map(|(kf, _)| kf)
+        .collect())
 }
 
 /// Plugins.txt, loadorder.txt and the INIs the pack sets; `own` finds the friend's own copy of an INI.
@@ -561,7 +605,11 @@ fn update(
                     source: source.clone(),
                     hash: n,
                 },
-                _ if sames.contains(&key) || !key.starts_with("data/") => {
+                _ if sames.contains(&key)
+                    || !key.starts_with("data/")
+                    || before.legacy
+                    || rules::protected(&key) =>
+                {
                     Op::Same { path: real.clone() }
                 }
                 // A file the game made with the pack's contents: the pack's now.
@@ -1190,7 +1238,13 @@ fn keep_back(game: &Game, journal: &Journal) -> Result<Vec<String>> {
         for (rel, file) in files::walk(&data)? {
             let rel = format!("{top}/{rel}");
             let key = fold(&rel);
-            if rules::stays(&rel) || placed.contains_key(&key) || sames.contains(&key) {
+            // Licensed files are never the game's output; v0.10 named no file the friend had.
+            if rules::stays(&rel)
+                || rules::protected(&rel)
+                || journal.legacy
+                || placed.contains_key(&key)
+                || sames.contains(&key)
+            {
                 continue;
             }
             if asides.get(&key).is_some_and(|a| !game.backup(a).exists()) {
@@ -1242,8 +1296,17 @@ pub fn unload(game: &Game) -> Result<Value> {
     };
     for (i, op) in ops.iter().enumerate().rev() {
         match op {
-            Op::Place { path, original, .. } => {
+            Op::Place {
+                path,
+                original,
+                source,
+                ..
+            } => {
                 let (dest, backup) = (game.root.join(path), game.backup(path));
+                // A licensed file an update of v0.11.0-0.11.3 adopted in place is the friend's own.
+                if !*original && rules::protected(path) && *source == dest {
+                    continue;
+                }
                 // An original with no backup was never moved: it is still in place.
                 if !*original || backup.exists() {
                     let _ = fs::remove_file(&dest);

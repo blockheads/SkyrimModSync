@@ -100,6 +100,8 @@ pub struct ModChange {
     pub bytes: u64,
     /// "nexus", "download" (a URL) or "host".
     pub from: &'static str,
+    /// Every path, as the pack names it.
+    pub paths: Vec<String>,
 }
 
 /// A licensed game file the host sends.
@@ -109,6 +111,10 @@ pub struct GameFile {
     pub bytes: u64,
     /// "missing" or "different" (another version).
     pub state: &'static str,
+    /// BLAKE3 of the host's copy, and of the player's when it differs.
+    pub host_hash: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub your_hash: Option<String>,
 }
 
 /// What a player's game and store lack for a pack: shown before anything downloads.
@@ -117,6 +123,9 @@ pub struct Check {
     pub pack: String,
     pub mods: Vec<ModChange>,
     pub game_files: Vec<GameFile>,
+    /// Every file to sync (mods and game files) and their size.
+    pub files: usize,
+    pub bytes: u64,
     /// About what downloads: whole archives not cached yet, and the host's files.
     pub download_bytes: u64,
     /// The player's own Data/ files moved aside while the pack is on.
@@ -155,6 +164,7 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
     for e in &plan.missing {
         let from = match &e.from {
             From::Base => {
+                let theirs = plan.theirs.get(&files::fold(&e.path)).cloned();
                 game_files.push(GameFile {
                     path: e.path.clone(),
                     bytes: e.size,
@@ -163,6 +173,8 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
                     } else {
                         "missing"
                     },
+                    host_hash: e.hash.clone(),
+                    your_hash: theirs,
                 });
                 download_bytes += e.size;
                 continue;
@@ -190,6 +202,7 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
             Some(&i) => {
                 mods[i].files += 1;
                 mods[i].bytes += e.size;
+                mods[i].paths.push(e.path.clone());
             }
             None => {
                 row.insert(name.clone(), mods.len());
@@ -198,6 +211,7 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
                     files: 1,
                     bytes: e.size,
                     from,
+                    paths: vec![e.path.clone()],
                 })
             }
         }
@@ -212,6 +226,8 @@ pub fn check(pack: &Pack, game: &Game, store: &Store) -> Result<Check> {
         .collect();
     Ok(Check {
         pack: pack.name.clone(),
+        files: plan.missing.len(),
+        bytes: plan.missing.iter().map(|e| e.size).sum(),
         mods,
         game_files,
         download_bytes,

@@ -49,6 +49,8 @@ struct App {
     /// The three as last saved: a change is saved at once, and a running download follows it.
     saved_limits: (usize, usize, f64),
     code: String,
+    /// Check lists every path (and game files' hashes).
+    every: bool,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -145,6 +147,7 @@ impl App {
             speed_limit: s.speed_limit.unwrap_or(0.0),
             saved_limits: (s.parallel().0, s.parallel().1, s.speed_limit.unwrap_or(0.0)),
             code,
+            every: false,
             shared,
         }
     }
@@ -208,11 +211,12 @@ impl App {
     }
 
     fn check(&self, ctx: &egui::Context) {
-        let code = self.code.trim().to_owned();
+        let (code, every) = (self.code.trim().to_owned(), self.every);
         self.start(ctx, "Checking...", move |s, shared| {
             let c = check_pack(Some(code), None, s)?;
             let mut sh = shared.lock().unwrap();
-            sh.log.extend(check_text(&c).lines().map(str::to_owned));
+            sh.log
+                .extend(check_text(&c, every).lines().map(str::to_owned));
             sh.enable = Some(if c.needs_download() {
                 format!("Download about {} and enable", size(c.download_bytes))
             } else {
@@ -395,6 +399,8 @@ impl eframe::App for App {
                 {
                     self.check(ctx);
                 }
+                ui.checkbox(&mut self.every, "Every file")
+                    .on_hover_text("Check lists each file, and for game files yours and the host's hash.");
                 if let Some(label) = &enable_label {
                     if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
                         self.enable(ctx);
