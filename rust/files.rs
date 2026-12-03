@@ -35,10 +35,21 @@ pub fn relative(s: &str) -> Result<()> {
     Ok(())
 }
 
-/// Errors name the file.
+/// Errors name the file by its folder and name (not the whole path: it holds the account name).
 pub fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let read = || -> Result<T> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
-    read().map_err(|e| Error::new(&e.code, format!("{}: {}", path.display(), e.message)))
+    read().map_err(|e| Error::new(&e.code, format!("{}: {}", short(path), e.message)))
+}
+
+fn short(path: &Path) -> String {
+    let mut last: Vec<_> = path
+        .iter()
+        .rev()
+        .take(2)
+        .map(|c| c.to_string_lossy())
+        .collect();
+    last.reverse();
+    last.join("/")
 }
 
 /// Written whole or not at all: a temp file, flushed, renamed over.
@@ -157,12 +168,13 @@ mod tests {
     #[test]
     fn a_json_error_names_the_file() {
         let dir = tempfile::tempdir().unwrap();
-        let p = dir.path().join("journal.json");
+        let p = dir.path().join(".skyrim-mod-sync/journal.json");
+        fs::create_dir(p.parent().unwrap()).unwrap();
         fs::write(&p, br#"{"pack":"A","ops":[]}"#).unwrap();
         let e = read_json::<Vec<String>>(&p).unwrap_err();
         assert_eq!(e.code, "invalid_json");
         assert!(
-            e.message.contains(&p.display().to_string()),
+            e.message.starts_with(".skyrim-mod-sync/journal.json: "),
             "{}",
             e.message
         );

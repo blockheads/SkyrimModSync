@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SkyrimModSync
+Comment=Play Skyrim with your friends' mod setup
+Exec=sms
+Icon=sms
+Terminal=false
+Categories=Game;

@@ -39,6 +39,46 @@ pub fn host_sends(path: &str) -> bool {
     protected(path) && !["steam_api64.dll", "bink2w64.dll"].contains(&fold(path).as_str())
 }
 
+/// Which kind of licensed game file, for the check's tree.
+pub fn game_group(path: &str) -> &'static str {
+    let n = fold(path);
+    if n.starts_with("data/cc") || n.starts_with("data/_resourcepack") || n == "skyrim.ccc" {
+        "Creation Club"
+    } else if ["textures", "meshes", "sounds"]
+        .iter()
+        .any(|k| n.starts_with(&format!("data/skyrim - {k}")))
+    {
+        "Textures, meshes and sounds BSAs"
+    } else if n.ends_with(".bsa") {
+        "Other game BSAs"
+    } else if n.ends_with(".esm") {
+        "Game plugins"
+    } else {
+        "Game executable"
+    }
+}
+
+/// A path against a pattern the player gave (case ignored, `*` any run of characters).
+pub fn matches(pattern: &str, path: &str) -> bool {
+    let (p, n) = (fold(pattern), fold(path));
+    let mut parts = p.split('*');
+    let first = parts.next().unwrap_or_default();
+    let Some(mut rest) = n.strip_prefix(first) else {
+        return false;
+    };
+    let parts: Vec<&str> = parts.collect();
+    let Some((last, middle)) = parts.split_last() else {
+        return rest.is_empty();
+    };
+    for part in middle {
+        match rest.find(part) {
+            Some(i) => rest = &rest[i + part.len()..],
+            None => return false,
+        }
+    }
+    rest.ends_with(last)
+}
+
 /// Game executables and the launcher slot: no pack source may name one (except SkyrimSE.exe as base).
 /// Covers saved copies such as SkyrimSE_1.6.1170.exe.
 pub fn executable(path: &str) -> bool {
@@ -134,6 +174,29 @@ mod tests {
         assert!(protected("SkyrimSE.exe"));
         assert!(!protected("Data/SkyrimCoopStart.esp"));
         assert!(!protected("skse64_loader.exe"));
+    }
+    #[test]
+    fn patterns_match_paths_case_ignored() {
+        assert!(matches(
+            "Data/Skyrim - Textures*.bsa",
+            "data/skyrim - textures8.BSA"
+        ));
+        assert!(matches("data/skyrim.esm", "Data/Skyrim.esm"));
+        assert!(matches("*", "SkyrimSE.exe"));
+        assert!(matches("Data/*Meshes*", "Data/Skyrim - Meshes1.bsa"));
+        assert!(!matches(
+            "Data/Skyrim - Textures*.bsa",
+            "Data/Skyrim - Interface.bsa"
+        ));
+        assert!(!matches("Data/Skyrim.esm", "Data/Skyrim.esm.bak"));
+        assert_eq!(
+            game_group("Data/Skyrim - Sounds.bsa"),
+            "Textures, meshes and sounds BSAs"
+        );
+        assert_eq!(game_group("Data/Skyrim - Interface.bsa"), "Other game BSAs");
+        assert_eq!(game_group("Data/ccBGSSSE001-Fish.bsa"), "Creation Club");
+        assert_eq!(game_group("Data/Update.esm"), "Game plugins");
+        assert_eq!(game_group("SkyrimSE.exe"), "Game executable");
     }
     #[test]
     fn the_voice_bsa_stays_the_players_own() {

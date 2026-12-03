@@ -39,8 +39,25 @@ pub struct Settings {
     /// The most to download, in MB a second (megabytes, not megabits); 0 or absent for no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit: Option<f64>,
+    /// Game files to keep your own copy of where it differs from the host's (paths, `*` patterns).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep_yours: Vec<String>,
 }
 impl Settings {
+    /// `keep_yours` without what covers `sync` ("all" clears it), then with `keep`.
+    pub fn keep(&mut self, sync: &[String], keep: &[String]) {
+        let fold = crate::files::fold;
+        if sync.iter().any(|p| p == "all") {
+            self.keep_yours.clear();
+        }
+        self.keep_yours
+            .retain(|k| !sync.iter().any(|p| crate::rules::matches(k, p)));
+        for p in keep {
+            if !self.keep_yours.iter().any(|k| fold(k) == fold(p)) {
+                self.keep_yours.push(p.clone());
+            }
+        }
+    }
     /// The download speed limit in bytes a second; 0 for none.
     pub fn speed_limit_bytes(&self) -> u64 {
         self.speed_limit

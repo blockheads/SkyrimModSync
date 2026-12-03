@@ -28,6 +28,21 @@ Decisions (2026-11-25):
   out-of-sync list), Download and enable, Disable, Cancel while busy. It shows the same lines the terminal
   prints (each step, download progress with speed and time left, the result), one for one. Hosts and
   scripts use the CLI, `--json` everywhere. Linux and Windows releases.
+- **Linux players get an AppImage** (v0.12, 2026-12-03): `sms-linux-x86_64.AppImage`, one file to
+  double-click like the Windows .exe. AppRun is sms itself (no bundled libraries: X11, Wayland,
+  xkbcommon and GL are loaded at run time, as the plain binary always did, so it links only glibc);
+  built from the release binary with mksquashfs and AppImage's own runtime, pinned by hash. With no
+  command and no terminal on stdin the window opens when there is a desktop (`DISPLAY` or
+  `WAYLAND_DISPLAY`); otherwise the CLI runs as before (ssh, cron, pipes). X11 (XWayland on a Wayland
+  desktop) is preferred, the window tested there; native Wayland only without it. The program's own
+  file is `$APPIMAGE`, not the binary in the read-only mount: the game folder beside it, the default
+  mod list beside it, the update's target and the relaunch after it. `$APPIMAGE` counts only when the
+  running binary is inside `$APPDIR`: an AppImage terminal (Ghostty) passes both on to every shell,
+  and a plain sms run there would otherwise update over the terminal. The plain binary stays in the
+  release for terminals and for its own updates. Started with `--appimage-extract-and-run` (no FUSE),
+  the runtime strips the flag and sets nothing; its `APPDIR` is `appimage_extracted_<hash>`, so the
+  relaunch after an update sets `APPIMAGE_EXTRACT_AND_RUN=1` then. The runtime's license (MIT, naming
+  the libraries linked into it) ships inside, at `usr/share/doc/appimage-runtime/LICENSE`.
 - **General**: codes and links travel between friends; no catalogue, no mod content shipped.
 - **RAR read in-process** (the `unrar` crate, RARLAB's unRAR source): Nexus mods shipped as .rar work like
   zip/7z for everyone. unRAR's license allows extraction only and is not GPL-compatible as such; accepted
@@ -35,11 +50,13 @@ Decisions (2026-11-25):
 - **Reports gated on both sides** (v0.10): friends see and confirm what they send; the host accepts each
   offer at its terminal. Anyone with the pack code may offer; only a yes writes anything.
 - **Self-update** (v0.10): the newest GitHub release, checked at every start (v0.10.1; once a day before); asked first; the binary is
-  checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside).
-  The command then runs again in the new binary, never on in the old process (v0.11.4): Linux names a
-  program whose file was renamed over "<path> (deleted)", so before v0.11.4 the re-run failed quietly
-  and the old code went on, reading files newer versions wrote (0.10.6 read a v0.11 journal.json as its
-  bare list: "invalid type: map, expected a sequence"). JSON read errors name the file.
+  checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside; an
+  AppImage replaces its AppImage file with the release's AppImage, the running copy keeps its mount).
+  The command then runs again in the new sms and never goes on in the old process (v0.12.1); the
+  relaunch path is taken before the swap, since Linux then names the running program "<path>
+  (deleted)". Before, the re-run failed there and the old code went on, misreading files newer
+  versions wrote (0.10.6 read a v0.11 journal.json as its bare list). The window, if the new sms does
+  not start, stays busy and asks to be restarted. JSON read errors name the file by folder and name.
 - **The player's settings outlive the pack** (v0.11, for a 175,000-file pack kept on for months): config
   files the pack placed follow dpkg's conffile rule; `Data/` files the game makes while the pack is on
   stay, and leave and come back with it; the same pack enabled again while on is updated in place.
@@ -58,6 +75,11 @@ pack  = files {path, size, blake3, from} + plugins + loadorder + ini + host id
 players: sms (no command; setup on the first run) → pack code (gist id or link)
          → fetch pack → list what is out of sync, ask → sync, enable → Play in Steam → sms disable
          (`sms check` lists only; `--yes` skips the question; the host's own sync never asks)
+the list: files and bytes in all, per mod (count, size, where from, every path), game files from the
+  host (missing / different, the host's hash and the player's), the player's own game files kept though they
+  differ; `--files` prints each path. The window draws it as a tree instead (mods with their paths, only
+  the rows in view drawn; game files by rules::game_group) where a differing game file can be unticked:
+  enable saves those to keep_yours. Its log has no per-path lines, so a 175,000-file pack stays light
 ```
 
 ## 1. The mod list (`list.rs`)
@@ -157,8 +179,10 @@ friend: Send reports / sms send → the list's patterns, last week, newest 10 �
 ## 4. Sync (`sync.rs`)
 
 ```
-plan → what the game and store lack; base BSAs / cc plugins missing or different → from the host (placed over the
-       player's, restored on disable); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
+plan → what the game and store lack; licensed files rules::host_sends (SkyrimSE.exe, the .esm files, the game
+       BSAs, cc*.esm/esl/bsa, _ResourcePack.esl/bsa, Skyrim.ccc) missing or different → from the host (placed over the
+       player's, restored on disable), except the ones that differ and settings keep_yours names (paths or `*`
+       patterns): the player's stay (journaled Same, check "yours"); steam_api64.dll / bink2w64.dll that differ → refuse (version/edition); the voice BSA is never in the pack
        and stays the player's (their language; every other game BSA holds all languages)
 archives 3 at a time: Nexus link (key) or URL → hash checked → wanted members into the store
 any failure / no key → those files from the host
@@ -191,6 +215,14 @@ game-made: at first enable every Data/ file the pack doesn't name is the friend'
   on, Data/ files nobody placed or set aside can only be the game's (or the player's while playing):
   disable moves them, and changed configs, to kept/ (a set-aside path only once its own file is in
   the backup, so a cut-short enable keeps nothing of the friend's); empty folders they leave go
+journals from v0.10 (a bare op list) name no Same file: unload sweeps nothing from Data/ for them, and
+  an update makes the pack paths they don't name Same, and backs up (original) a Data/ file it replaces
+  that they don't name (configs: the three-way rule). The journal keeps `legacy` through updates until the
+  pack comes out, so a file of the player's the new version drops is never swept either. Licensed files (rules::protected) are never the
+  game's: never swept, never adopted (v0.11.0-0.11.3 swept a v0.10 friend's own BSAs and .esm files
+  into kept/, and the next enable asked the host for ~12 GB of them, 2026-12-02); a pack file kept/ holds
+  with the pack's hash comes back (Keep, journaled Same) instead of downloading; one in another version
+  comes back too (Keep) and is then the original the pack's goes over (Place original: restored on disable)
 enable of the same pack: kept game files → Keep; kept configs → the rule above with P from kept.json;
   a kept file the pack now ships: config → conflict, other → the pack's; kept/ removed once loaded
 update in place (enable, same pack name, loaded): plan = only differences, steps
@@ -204,6 +236,19 @@ Measured on v0.5 (this machine, 22 GB clean game, page cache smaller than the da
 (v0.4.1: 21 s); memory-mapped hashing was slower (25-32 s) and was dropped. Binary 9.5 MB (v0.4.1: 26 MB), same
 speed (size-optimized build, hashing/unpacking/crypto at full optimization).
 
+### The player chooses which differing game files sync (2026-12-03)
+
+Several friends were asked for ~12 GB, about all of `Skyrim - *.bsa`, and the cause is not proven (a
+v0.10 → v0.11 kept/ sweep, or BSAs that differ from the host's byte for byte). Everything that differs still
+syncs by default (the safe choice: same game everywhere), but the player decides: the check's tree in the
+window has a checkbox per differing game file and per kind, and `sms setup --keep-yours` / `--sync-yours`
+does the same from the command line. Kept files are journaled Same, so enable and disable leave them alone.
+Missing game files and mods have no checkbox: the pack does not load without them. The textures, meshes and
+sounds BSAs (11.35 GB of a 1.6 game) only look and sound different; the exe, .esm files, Interface and
+Shaders follow the game build, so keeping those is the player's risk. Ticking a kept file again while the
+pack is on updates in place (theirs go to the backup); unticking one the host's copy is already on keeps
+the host's until disable.
+
 ## Later
 
 Converters into the mod list or straight into a pack (scanning an installed game folder against the downloaded
@@ -216,4 +261,7 @@ Playing a converted pack, a friend syncing one from Nexus or `sms host --publish
 on Windows (double-click detection, closing the console), keep/update in place (v0.11) on a real large pack
 or on Windows (tested on fake games on Linux only). Tested in v0.7: the double-click flow on a fake game, P2P
 through iroh's public relays (same machine), the real gist upload; in v0.8 the window on Linux (X11, fake game:
-check, enable, disable).
+check, enable, disable). Tested in v0.12: the AppImage under Xvfb with no terminal (the window opens,
+the game folder found beside the AppImage), its CLI, its update swap on a temp file; not tested: native
+Wayland (no headless compositor here; the backend choice is unit-tested), a real update of an AppImage from a
+release, file managers that start programs with a terminal on stdin.
