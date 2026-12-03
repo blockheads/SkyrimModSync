@@ -306,6 +306,24 @@ pub fn install(release: &Release, relaunch: bool) -> Result<Replaced> {
     Ok(replaced)
 }
 
+/// Runs `again` (the updated sms, from `relaunch` taken before the update) with this command line
+/// and waits; its exit code. Never goes on in this process: the old code would misread what newer
+/// versions wrote. A start that fails asks the person to start sms again.
+pub fn run_again(again: std::io::Result<std::process::Command>) -> i32 {
+    let status = again.and_then(|mut c| {
+        c.args(std::env::args_os().skip(1))
+            .env("SMS_NO_UPDATE", "1")
+            .status()
+    });
+    match status {
+        Ok(s) => s.code().unwrap_or(2),
+        Err(e) => {
+            eprintln!("error: sms is updated but did not start again ({e}): start it again.");
+            2
+        }
+    }
+}
+
 /// The previous binary left by an update on Windows.
 pub fn tidy() {
     if let Ok(exe) = program() {
@@ -316,6 +334,13 @@ pub fn tidy() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn an_updated_sms_that_does_not_start_ends_this_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = std::process::Command::new(dir.path().join("gone"));
+        assert_eq!(run_again(Ok(gone)), 2);
+        assert_eq!(run_again(Err(std::io::Error::other("no path"))), 2);
+    }
     #[test]
     fn versions_compare_as_numbers() {
         assert!(newer("0.10.0", "0.9.1"));

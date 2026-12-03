@@ -919,6 +919,8 @@ fn offer_update(command: &Option<Command>) -> Option<ExitCode> {
         eprintln!("Later, then: `sms update` any time.");
         return None;
     }
+    // Resolved before the swap: once renamed over, Linux names this program "<path> (deleted)".
+    let again = update::relaunch();
     match update::install(&release, false) {
         Err(e) => {
             eprintln!("error: {}", e.message);
@@ -931,13 +933,7 @@ fn offer_update(command: &Option<Command>) -> Option<ExitCode> {
         }
         Ok(update::Replaced::Now) => {}
     }
-    let status = update::relaunch()
-        .ok()?
-        .args(std::env::args_os().skip(1))
-        .env("SMS_NO_UPDATE", "1")
-        .status()
-        .ok()?;
-    Some(ExitCode::from(status.code().unwrap_or(2) as u8))
+    Some(ExitCode::from(update::run_again(again) as u8))
 }
 
 /// The list `sms host add` writes to: the default one, or a new modlist.json here.

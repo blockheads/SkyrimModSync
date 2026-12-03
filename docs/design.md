@@ -52,6 +52,11 @@ Decisions (2026-11-25):
 - **Self-update** (v0.10): the newest GitHub release, checked at every start (v0.10.1; once a day before); asked first; the binary is
   checked against the release's SHA256SUMS and swapped in place (Windows: the old one renamed aside; an
   AppImage replaces its AppImage file with the release's AppImage, the running copy keeps its mount).
+  The command then runs again in the new sms and never goes on in the old process (v0.12.1); the
+  relaunch path is taken before the swap, since Linux then names the running program "<path>
+  (deleted)". Before, the re-run failed there and the old code went on, misreading files newer
+  versions wrote (0.10.6 read a v0.11 journal.json as its bare list). The window, if the new sms does
+  not start, stays busy and asks to be restarted. JSON read errors name the file by folder and name.
 - **The player's settings outlive the pack** (v0.11, for a 175,000-file pack kept on for months): config
   files the pack placed follow dpkg's conffile rule; `Data/` files the game makes while the pack is on
   stay, and leave and come back with it; the same pack enabled again while on is updated in place.

@@ -120,6 +120,9 @@ next to the list. Nothing arrives without your yes.
 - sms checks for a newer release every time it starts and asks before updating (`sms update` any time;
   `SMS_NO_UPDATE=1` turns the check off). The Linux AppImage updates the AppImage file itself (its
   folder must be writable).
+  After an update the command runs again in the new sms; on Windows, when the new one can only go in
+  once sms closes, start sms again yourself. Updating from 0.12.0 or older, the old sms may go on with
+  your command and fail once (0.10.6: "invalid type: map, expected a sequence"): run it again.
 - `sms check [code]` lists what is out of sync without downloading; `--files` (also on `sms enable`)
   lists every path, and for game files the host's hash and yours. `--json` always includes them.
 - Game files that differ from the host's come from the host, and can be most of the game (another

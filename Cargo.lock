@@ -4382,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "skyrim-mod-sync"
-version = "0.12.0"
+version = "0.12.1"
 dependencies = [
  "blake3",
  "clap",

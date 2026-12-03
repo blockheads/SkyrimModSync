@@ -296,12 +296,20 @@ impl App {
 
     /// Installs the newer release and starts it in place of this window.
     fn update_sms(&self, ctx: &egui::Context, release: update::Release) {
-        self.start(ctx, "Updating sms...", move |_, _| {
+        self.start(ctx, "Updating sms...", move |_, shared| {
+            // Resolved before the swap: once renamed over, Linux names this program "<path> (deleted)".
+            let again = update::relaunch();
             // Swapped after this window closes: the helper starts the new sms itself.
             if update::install(&release, true)? == update::Replaced::Now {
-                update::relaunch()?
-                    .args(std::env::args_os().skip(1))
-                    .spawn()?;
+                let started = again.and_then(|mut c| c.args(std::env::args_os().skip(1)).spawn());
+                if started.is_err() {
+                    // Never on in the old program: it stays busy until the person closes it.
+                    shared.lock().unwrap().busy =
+                        Some("sms is updated: close this window and start sms again.");
+                    loop {
+                        std::thread::park();
+                    }
+                }
             }
             std::process::exit(0);
         });
