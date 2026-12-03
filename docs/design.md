@@ -70,6 +70,11 @@ pack  = files {path, size, blake3, from} + plugins + loadorder + ini + host id
 players: sms (no command; setup on the first run) → pack code (gist id or link)
          → fetch pack → list what is out of sync, ask → sync, enable → Play in Steam → sms disable
          (`sms check` lists only; `--yes` skips the question; the host's own sync never asks)
+the list: files and bytes in all, per mod (count, size, where from, every path), game files from the
+  host (missing / different, the host's hash and the player's), the player's own game files kept though they
+  differ; `--files` prints each path. The window draws it as a tree instead (mods with their paths, only
+  the rows in view drawn; game files by rules::game_group) where a differing game file can be unticked:
+  enable saves those to keep_yours. Its log has no per-path lines, so a 175,000-file pack stays light
 ```
 
 ## 1. The mod list (`list.rs`)
@@ -169,8 +174,10 @@ friend: Send reports / sms send → the list's patterns, last week, newest 10 �
 ## 4. Sync (`sync.rs`)
 
 ```
-plan → what the game and store lack; base BSAs / cc plugins missing or different → from the host (placed over the
-       player's, restored on disable); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
+plan → what the game and store lack; licensed files rules::host_sends (SkyrimSE.exe, the .esm files, the game
+       BSAs, cc*.esm/esl/bsa, _ResourcePack.esl/bsa, Skyrim.ccc) missing or different → from the host (placed over the
+       player's, restored on disable), except the ones that differ and settings keep_yours names (paths or `*`
+       patterns): the player's stay (journaled Same, check "yours"); steam_api64.dll / bink2w64.dll that differ → refuse (version/edition); the voice BSA is never in the pack
        and stays the player's (their language; every other game BSA holds all languages)
 archives 3 at a time: Nexus link (key) or URL → hash checked → wanted members into the store
 any failure / no key → those files from the host
@@ -203,6 +210,14 @@ game-made: at first enable every Data/ file the pack doesn't name is the friend'
   on, Data/ files nobody placed or set aside can only be the game's (or the player's while playing):
   disable moves them, and changed configs, to kept/ (a set-aside path only once its own file is in
   the backup, so a cut-short enable keeps nothing of the friend's); empty folders they leave go
+journals from v0.10 (a bare op list) name no Same file: unload sweeps nothing from Data/ for them, and
+  an update makes the pack paths they don't name Same, and backs up (original) a Data/ file it replaces
+  that they don't name (configs: the three-way rule). The journal keeps `legacy` through updates until the
+  pack comes out, so a file of the player's the new version drops is never swept either. Licensed files (rules::protected) are never the
+  game's: never swept, never adopted (v0.11.0-0.11.3 swept a v0.10 friend's own BSAs and .esm files
+  into kept/, and the next enable asked the host for ~12 GB of them, 2026-12-02); a pack file kept/ holds
+  with the pack's hash comes back (Keep, journaled Same) instead of downloading; one in another version
+  comes back too (Keep) and is then the original the pack's goes over (Place original: restored on disable)
 enable of the same pack: kept game files → Keep; kept configs → the rule above with P from kept.json;
   a kept file the pack now ships: config → conflict, other → the pack's; kept/ removed once loaded
 update in place (enable, same pack name, loaded): plan = only differences, steps
@@ -215,6 +230,19 @@ update in place (enable, same pack name, loaded): plan = only differences, steps
 Measured on v0.5 (this machine, 22 GB clean game, page cache smaller than the data): a cold publish read 10-17 s
 (v0.4.1: 21 s); memory-mapped hashing was slower (25-32 s) and was dropped. Binary 9.5 MB (v0.4.1: 26 MB), same
 speed (size-optimized build, hashing/unpacking/crypto at full optimization).
+
+### The player chooses which differing game files sync (2026-12-03)
+
+Several friends were asked for ~12 GB, about all of `Skyrim - *.bsa`, and the cause is not proven (a
+v0.10 → v0.11 kept/ sweep, or BSAs that differ from the host's byte for byte). Everything that differs still
+syncs by default (the safe choice: same game everywhere), but the player decides: the check's tree in the
+window has a checkbox per differing game file and per kind, and `sms setup --keep-yours` / `--sync-yours`
+does the same from the command line. Kept files are journaled Same, so enable and disable leave them alone.
+Missing game files and mods have no checkbox: the pack does not load without them. The textures, meshes and
+sounds BSAs (11.35 GB of a 1.6 game) only look and sound different; the exe, .esm files, Interface and
+Shaders follow the game build, so keeping those is the player's risk. Ticking a kept file again while the
+pack is on updates in place (theirs go to the backup); unticking one the host's copy is already on keeps
+the host's until disable.
 
 ## Later
 

@@ -200,6 +200,7 @@ fn world() -> World {
         root: f.join("game"),
         local: f.join("local"),
         documents: f.join("docs"),
+        keep_yours: vec![],
     };
     let pack = Arc::new(Mutex::new(vec![]));
     let api = fake_api(pack.clone());
@@ -526,6 +527,35 @@ fn check_lists_what_is_out_of_sync_and_downloads_nothing() {
     let state = |p: &str| c.game_files.iter().find(|f| f.path == p).map(|f| f.state);
     assert_eq!(state("Data/Skyrim - Textures0.bsa"), Some("different"));
     assert_eq!(state("Data/ccBGSSSE001-Fish.esm"), Some("missing"));
+    // Every path, the totals, and for a different game file both hashes.
+    let b = c.mods.iter().find(|m| m.name == "B").unwrap();
+    assert_eq!(b.paths.len(), 3);
+    assert!(b
+        .paths
+        .iter()
+        .all(|p| pack.files.iter().any(|e| &e.path == p)));
+    let listed = c.game_files.len() + c.mods.iter().map(|m| m.files).sum::<usize>();
+    assert_eq!(c.files, listed);
+    let sizes = c.game_files.iter().map(|f| f.bytes).sum::<u64>()
+        + c.mods.iter().map(|m| m.bytes).sum::<u64>();
+    assert_eq!(c.bytes, sizes);
+    let tex = c
+        .game_files
+        .iter()
+        .find(|f| f.path == "Data/Skyrim - Textures0.bsa")
+        .unwrap();
+    assert_eq!(tex.host_hash, hash_of(b"textures-1.7"));
+    assert_eq!(
+        tex.your_hash.as_deref(),
+        Some(hash_of(b"textures-1.6").as_str())
+    );
+    let fish = c
+        .game_files
+        .iter()
+        .find(|f| f.path == "Data/ccBGSSSE001-Fish.esm");
+    assert_eq!(fish.unwrap().your_hash, None);
+    let json = serde_json::to_value(&c).unwrap();
+    assert!(json["mods"][0]["paths"].is_array() && json["files"].is_u64());
     assert!(c.set_aside.iter().any(|p| p == "Data/Friend.esp"));
     assert!(c.download_bytes > 0);
     assert_eq!(w.friend_tree(), before, "the game is untouched");
@@ -542,6 +572,117 @@ fn check_lists_what_is_out_of_sync_and_downloads_nothing() {
     stop.store(true, Ordering::Relaxed);
     let c = sync::check(&pack, &w.friend, &w.store()).unwrap();
     assert!(!c.needs_download(), "synced: nothing left to get");
+}
+
+#[test]
+fn game_files_the_friend_unticks_stay_theirs_and_the_rest_still_sync() {
+    let mut w = world();
+    write(&w.root, "game/Data/Skyrim - Textures0.bsa", b"textures-1.7");
+    write(&w.root, "game/Data/Skyrim - Meshes0.bsa", b"meshes-1.7");
+    write(
+        &w.root,
+        "game/Data/Skyrim - Interface.bsa",
+        b"interface-1.7",
+    );
+    write(&w.root, "game/Data/ccBGSSSE001-Fish.esm", b"fish-plugin");
+    write(
+        &w.friend.root,
+        "Data/Skyrim - Textures0.bsa",
+        b"textures-1.6",
+    );
+    write(&w.friend.root, "Data/Skyrim - Meshes0.bsa", b"meshes-1.6");
+    write(
+        &w.friend.root,
+        "Data/Skyrim - Interface.bsa",
+        b"interface-1.6",
+    );
+    let before = w.friend_tree();
+    w.publish();
+    let net = w.net(Some("friend"));
+    let pack = sync::fetch_pack("github:fake/pack", &net, None).unwrap();
+    // By default everything that differs syncs.
+    let c = sync::check(&pack, &w.friend, &w.store()).unwrap();
+    assert_eq!(c.game_files.len(), 4);
+    assert!(c.yours.is_empty());
+
+    // Kept: a pattern and an exact path. A missing file still comes, kept or not.
+    w.friend.keep_yours = vec![
+        "data/skyrim - textures*.bsa".into(),
+        "Data/Skyrim - Meshes0.bsa".into(),
+        "Data/ccBGSSSE001-Fish.esm".into(),
+    ];
+    let c = sync::check(&pack, &w.friend, &w.store()).unwrap();
+    let mut yours: Vec<&str> = c.yours.iter().map(|f| f.path.as_str()).collect();
+    yours.sort();
+    assert_eq!(
+        yours,
+        ["Data/Skyrim - Meshes0.bsa", "Data/Skyrim - Textures0.bsa"]
+    );
+    let tex = c
+        .yours
+        .iter()
+        .find(|f| f.path.contains("Textures0"))
+        .unwrap();
+    assert_eq!(
+        (tex.state, tex.your_hash.as_deref()),
+        ("yours", Some(hash_of(b"textures-1.6").as_str()))
+    );
+    let mut game: Vec<(&str, &str)> = c
+        .game_files
+        .iter()
+        .map(|f| (f.path.as_str(), f.state))
+        .collect();
+    game.sort();
+    assert_eq!(
+        game,
+        [
+            ("Data/Skyrim - Interface.bsa", "different"),
+            ("Data/ccBGSSSE001-Fish.esm", "missing")
+        ]
+    );
+
+    let (addr, stop) = w.serve();
+    let synced = w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(
+        synced["host_files"], 5,
+        "B's 3 files, Interface and the fish"
+    );
+    w.load();
+    assert_eq!(w.read("Data/Skyrim - Textures0.bsa"), b"textures-1.6");
+    assert_eq!(w.read("Data/Skyrim - Meshes0.bsa"), b"meshes-1.6");
+    assert_eq!(w.read("Data/Skyrim - Interface.bsa"), b"interface-1.7");
+
+    // Ticked again while the pack is on: an update takes the host's, unload gives theirs back.
+    w.friend.keep_yours.clear();
+    let (addr, stop) = w.serve();
+    let synced = w.sync("github:fake/pack", Some("friend"), Some(addr));
+    stop.store(true, Ordering::Relaxed);
+    assert_eq!(synced["host_files"], 2, "the two BSAs");
+    w.load();
+    assert_eq!(w.read("Data/Skyrim - Textures0.bsa"), b"textures-1.7");
+    assert_eq!(w.read("Data/Skyrim - Meshes0.bsa"), b"meshes-1.7");
+    deploy::unload(&w.friend).unwrap();
+    assert_eq!(w.friend_tree(), before, "the friend's game is as it was");
+}
+
+#[test]
+fn keep_and_sync_yours_edit_the_settings_list() {
+    let mut s = crate::config::Settings::default();
+    s.keep(
+        &[],
+        &["Data/Skyrim - Textures*.bsa".into(), "SkyrimSE.exe".into()],
+    );
+    s.keep(&[], &["skyrimse.EXE".into()]);
+    assert_eq!(
+        s.keep_yours,
+        ["Data/Skyrim - Textures*.bsa", "SkyrimSE.exe"]
+    );
+    // Ticking one file the pattern covers takes the pattern out.
+    s.keep(&["Data/Skyrim - Textures3.bsa".into()], &[]);
+    assert_eq!(s.keep_yours, ["SkyrimSE.exe"]);
+    s.keep(&["all".into()], &["Data/Update.esm".into()]);
+    assert_eq!(s.keep_yours, ["Data/Update.esm"]);
 }
 
 #[test]
@@ -646,6 +787,7 @@ fn the_host_plays_its_own_pack_from_its_own_files() {
         root: w.root.join("game"),
         local: w.root.join("host-local"),
         documents: w.root.join("host-docs"),
+        keep_yours: vec![],
     };
     let before = tree(&[&game.root]);
     let st = Store::open(&w.root.join("host-store")).unwrap();
@@ -955,6 +1097,7 @@ fn rig() -> Rig {
             root: r.join("game"),
             local: r.join("local"),
             documents: r.join("docs"),
+            keep_yours: vec![],
         },
         store: Store::open(&r.join("store")).unwrap(),
         _dir: dir,
@@ -1339,6 +1482,154 @@ fn a_journal_from_before_v0_11_still_updates_and_unloads() {
     assert_eq!(r.vanilla(), before);
     r.enable(&v2);
     assert_eq!(r.read("Data/SKSE/Plugins/b.ini"), b"b mine");
+}
+
+/// A pack with the player's own Skyrim.esm as a base file (not in the store: only theirs has it).
+fn with_base(r: &Rig, files: &[(&str, &[u8])]) -> Pack {
+    let mut pack = r.pack(files);
+    let esm = blake3::hash(b"esm").to_hex().to_string();
+    pack.files.push(Entry {
+        path: "Data/Skyrim.esm".into(),
+        size: 3,
+        hash: esm,
+        r#mod: None,
+        from: From::Base,
+    });
+    pack
+}
+
+/// The journal as v0.10 wrote it: the bare list, no hashes, backup names or `same` ops.
+fn as_v0_10(r: &Rig) {
+    let path = r.game.root.join(".skyrim-mod-sync/journal.json");
+    let mut j: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut ops = j["ops"].take();
+    let ops: Vec<serde_json::Value> = ops
+        .as_array_mut()
+        .unwrap()
+        .drain(..)
+        .filter(|op| op["op"] != "same")
+        .map(|mut op| {
+            let o = op.as_object_mut().unwrap();
+            o.remove("hash");
+            o.remove("backup");
+            op
+        })
+        .collect();
+    fs::write(&path, serde_json::to_vec(&ops).unwrap()).unwrap();
+}
+
+#[test]
+fn disable_after_a_v0_10_enable_leaves_the_players_own_game_files_in_place() {
+    let r = rig();
+    let before = r.vanilla();
+    let pack = with_base(&r, &[("Data/Mod.esp", b"esp")]);
+    r.enable(&pack);
+    as_v0_10(&r);
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm", "not swept into kept/");
+    assert_eq!(r.vanilla(), before);
+    let plan = r.plan(&pack);
+    assert!(plan.missing.is_empty(), "nothing to download again");
+}
+
+#[test]
+fn an_update_over_a_v0_10_journal_never_takes_the_players_game_files() {
+    let r = rig();
+    let before = r.vanilla();
+    r.enable(&with_base(&r, &[("Data/Mod.esp", b"esp")]));
+    as_v0_10(&r);
+    let (plan, _) = r.enable(&with_base(&r, &[("Data/Mod.esp", b"esp 2")]));
+    assert!(plan.update.is_some());
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm", "not deleted");
+    assert_eq!(r.vanilla(), before);
+}
+
+/// A pack whose Skyrim.esm is the host's other version (a base file the store has).
+fn with_host_esm(r: &Rig, files: &[(&str, &[u8])], esm: &[u8]) -> Pack {
+    let mut all = files.to_vec();
+    all.push(("Data/Skyrim.esm", esm));
+    let mut pack = r.pack(&all);
+    for e in &mut pack.files {
+        if e.path == "Data/Skyrim.esm" {
+            e.from = From::Base;
+        }
+    }
+    pack
+}
+
+#[test]
+fn an_update_over_a_v0_10_journal_that_replaces_a_game_file_backs_up_the_players() {
+    let r = rig();
+    let before = r.vanilla();
+    r.enable(&with_base(&r, &[("Data/Mod.esp", b"esp")]));
+    as_v0_10(&r);
+    let (plan, _) = r.enable(&with_host_esm(&r, &[("Data/Mod.esp", b"esp")], b"esm 2"));
+    assert!(plan.update.is_some());
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm 2");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm", "the player's own back");
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn a_v0_10_players_own_mod_file_the_next_version_drops_stays_theirs() {
+    let r = rig();
+    write(&r.game.root, "Data/Shared.esp", b"shared");
+    let before = r.vanilla();
+    r.enable(&with_base(
+        &r,
+        &[("Data/Mod.esp", b"esp"), ("Data/Shared.esp", b"shared")],
+    ));
+    as_v0_10(&r);
+    let (plan, _) = r.enable(&with_base(&r, &[("Data/Mod.esp", b"esp 2")]));
+    assert!(plan.update.is_some());
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.read("Data/Shared.esp"), b"shared", "not swept into kept/");
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn a_kept_game_file_in_another_version_is_the_original_the_hosts_goes_over() {
+    let r = rig();
+    let before = r.vanilla();
+    let pack = with_host_esm(&r, &[("Data/Mod.esp", b"esp")], b"esm 2");
+    let key = blake3::hash(b"Big").to_hex().to_string();
+    let kept = r.game.root.join(".skyrim-mod-sync/kept").join(&key[..16]);
+    fs::create_dir_all(kept.join("files/Data")).unwrap();
+    fs::rename(
+        r.game.root.join("Data/Skyrim.esm"),
+        kept.join("files/Data/Skyrim.esm"),
+    )
+    .unwrap();
+    fs::write(kept.join("kept.json"), br#"{"pack":"Big"}"#).unwrap();
+    r.enable(&pack);
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm 2");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before, "the player's own Skyrim.esm is back");
+}
+
+#[test]
+fn game_files_an_earlier_disable_kept_come_back_instead_of_downloading() {
+    let r = rig();
+    let before = r.vanilla();
+    let pack = with_base(&r, &[("Data/Mod.esp", b"esp")]);
+    // What v0.11.0-0.11.3 did to a v0.10 friend: their Skyrim.esm moved into kept/.
+    let key = blake3::hash(b"Big").to_hex().to_string();
+    let kept = r.game.root.join(".skyrim-mod-sync/kept").join(&key[..16]);
+    fs::create_dir_all(kept.join("files/Data")).unwrap();
+    fs::rename(
+        r.game.root.join("Data/Skyrim.esm"),
+        kept.join("files/Data/Skyrim.esm"),
+    )
+    .unwrap();
+    fs::write(kept.join("kept.json"), br#"{"pack":"Big"}"#).unwrap();
+    let plan = r.plan(&pack);
+    assert!(plan.missing.is_empty(), "{:?}", plan.missing);
+    r.enable(&pack);
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before, "theirs again, in the game");
 }
 
 // A game folder Vortex deployed (`sms host vortex`).
@@ -1846,6 +2137,7 @@ fn a_friend_on_the_steam_version_gets_a_downgraded_file_as_a_small_patch() {
         root: f.join("game"),
         local: f.join("local"),
         documents: f.join("docs"),
+        keep_yours: vec![],
     };
     let store = Store::open(&f.join("store")).unwrap();
     let net = Net::with("http://127.0.0.1:1", "http://127.0.0.1:1", false, None).unwrap();
@@ -1893,6 +2185,7 @@ fn a_converted_pack_syncs_from_the_hosts_archives_and_loads_the_vortex_files() {
         root: f.join("game"),
         local: f.join("local"),
         documents: f.join("docs"),
+        keep_yours: vec![],
     };
     let store = Store::open(&f.join("store")).unwrap();
     let net = Net::new(None).unwrap();
@@ -1943,6 +2236,7 @@ fn real_vortex_pack_enables_into_a_clean_copy() {
         root: dir.join("game"),
         local: dir.join("local"),
         documents: dir.join("docs"),
+        keep_yours: vec![],
     };
     let store = Store::open(&dir.join("store")).unwrap();
     let mut times = serde_json::Map::new();

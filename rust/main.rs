@@ -68,6 +68,13 @@ enum Command {
         /// The most to download, in MB a second (megabytes; 0 for no limit).
         #[arg(long, value_name = "MB_PER_SECOND")]
         speed_limit: Option<f64>,
+        /// Keep your own copy of these game files where it differs from the host's, downloading
+        /// nothing for them: paths or patterns ("Data/Skyrim - Textures*.bsa"). Missing ones still come.
+        #[arg(long, value_name = "PATH")]
+        keep_yours: Vec<String>,
+        /// Sync these again (paths or patterns as given to --keep-yours; "all" for every one).
+        #[arg(long, value_name = "PATH")]
+        sync_yours: Vec<String>,
     },
     /// Sync a pack and put it in the game; then start Skyrim from Steam. Without a code: the last one.
     /// Lists what is out of sync and asks before downloading.
@@ -77,6 +84,9 @@ enum Command {
         /// Download without asking.
         #[arg(long, short)]
         yes: bool,
+        /// List every file to sync, and for game files yours and the host's hash.
+        #[arg(long)]
+        files: bool,
         /// Reach the host at this address directly (local tests).
         #[arg(long, hide = true)]
         peer_address: Option<SocketAddr>,
@@ -87,6 +97,9 @@ enum Command {
     Check {
         #[arg(help = PACK)]
         code: Option<String>,
+        /// List every file to sync, and for game files yours and the host's hash.
+        #[arg(long)]
+        files: bool,
         #[arg(long, hide = true)]
         peer_address: Option<SocketAddr>,
     },
@@ -214,6 +227,7 @@ fn game(s: &Settings) -> Result<Game> {
         root: config::require(&s.game, "game folder")?,
         local: config::require(&s.local, "settings folder")?,
         documents: config::require(&s.documents, "documents folder")?,
+        keep_yours: s.keep_yours.clone(),
     })
 }
 fn store(s: &Settings) -> Result<Store> {
@@ -460,11 +474,17 @@ fn choose(
     }
 }
 
-/// What is out of sync, for a person to read.
-fn describe(c: &sync::Check) -> String {
+/// What is out of sync, for a person to read; `every`: each path, and game files' hashes.
+fn describe(c: &sync::Check, every: bool) -> String {
     let mut out = format!("Pack \"{}\":\n", c.pack);
     if !c.needs_download() {
         out.push_str("  Everything is synced.\n");
+    } else {
+        out.push_str(&format!(
+            "  To sync: {} files, {}.\n",
+            c.files,
+            size(c.bytes)
+        ));
     }
     if !c.mods.is_empty() {
         let files: usize = c.mods.iter().map(|m| m.files).sum();
@@ -482,6 +502,11 @@ fn describe(c: &sync::Check) -> String {
                 m.files,
                 size(m.bytes)
             ));
+            if every {
+                for p in &m.paths {
+                    out.push_str(&format!("      {p}\n"));
+                }
+            }
         }
     }
     if !c.game_files.is_empty() {
@@ -494,7 +519,48 @@ fn describe(c: &sync::Check) -> String {
                 f.state,
                 size(f.bytes)
             ));
+            if every {
+                out.push_str(&format!("      host's {}\n", f.host_hash));
+                if let Some(h) = &f.your_hash {
+                    out.push_str(&format!("      yours  {h}\n"));
+                }
+            }
         }
+        let (n, bytes) = c
+            .game_files
+            .iter()
+            .filter(|f| f.state == "different")
+            .fold((0, 0), |(n, b), f| (n + 1, b + f.bytes));
+        if n > 0 {
+            out.push_str(&format!(
+                "  {n} of your game files ({}) differ from the host's: another Skyrim version, edition or language? Steam's \"Verify integrity of game files\" puts yours back to Steam's. To keep yours: untick them in the window, or `sms setup --keep-yours <path>` (patterns: \"Data/Skyrim - Textures*.bsa\").\n",
+                size(bytes)
+            ));
+        }
+    }
+    if !c.yours.is_empty() {
+        let bytes: u64 = c.yours.iter().map(|f| f.bytes).sum();
+        out.push_str(&format!(
+            "\nYour own game files kept though they differ from the host's ({} files, {}; nothing to download):\n",
+            c.yours.len(),
+            size(bytes)
+        ));
+        let width = c.yours.iter().map(|f| f.path.len()).max().unwrap_or(0);
+        for f in &c.yours {
+            out.push_str(&format!("  {:width$}  {:>8}\n", f.path, size(f.bytes)));
+            if every {
+                out.push_str(&format!("      host's {}\n", f.host_hash));
+                if let Some(h) = &f.your_hash {
+                    out.push_str(&format!("      yours  {h}\n"));
+                }
+            }
+        }
+        out.push_str(
+            "  To take the host's: `sms setup --sync-yours all` (the window: tick them).\n",
+        );
+    }
+    if c.needs_download() && !every {
+        out.push_str("\nEvery file: `sms check --files` (the window: open a mod in the list).\n");
     }
     if !c.set_aside.is_empty() {
         let plugins: Vec<&str> = c
@@ -556,18 +622,19 @@ fn check(
     code: Option<String>,
     direct: Option<SocketAddr>,
     s: &Settings,
+    every: bool,
     json_mode: bool,
 ) -> Result<Value> {
     let c = check_pack(code, direct, s)?;
     if json_mode {
         return Ok(serde_json::to_value(&c)?);
     }
-    Ok(json!({ "note": check_text(&c) }))
+    Ok(json!({ "note": check_text(&c, every) }))
 }
 
 /// The check's list and what it comes to.
-fn check_text(c: &sync::Check) -> String {
-    let mut out = describe(c);
+fn check_text(c: &sync::Check, every: bool) -> String {
+    let mut out = describe(c, every);
     if c.needs_download() {
         out.push_str(&format!("\nAbout {} to download.", size(c.download_bytes)));
     }
@@ -599,12 +666,12 @@ fn do_load(g: &Game, st: &Store) -> Result<Value> {
 const PLAY: &str = "Start Skyrim from Steam. Disable puts your game back as it was.";
 
 /// The CLI's question before downloading: the list, then yes or no (JSON: the list as an event, yes).
-fn ask_cli(c: &sync::Check, yes: bool, json_mode: bool) -> Result<bool> {
+fn ask_cli(c: &sync::Check, yes: bool, every: bool, json_mode: bool) -> Result<bool> {
     if json_mode {
         skyrim_mod_sync::event("out_of_sync", serde_json::to_value(c)?);
         return Ok(true);
     }
-    eprintln!("\n{}", describe(c));
+    eprintln!("\n{}", describe(c, every));
     Ok(!c.needs_download()
         || yes
         || confirm(&format!("Download about {}?", size(c.download_bytes)))?)
@@ -667,7 +734,7 @@ fn guided(interactive: bool) -> Result<Value> {
     let s = ready(interactive)?;
     let last = std::fs::read_to_string(store(&s)?.root.join("source.txt")).ok();
     let code = config::ask("Pack code (paste it here)?", last.as_deref(), interactive)?;
-    enable(Some(code), None, &s, &|c| ask_cli(c, false, false))
+    enable(Some(code), None, &s, &|c| ask_cli(c, false, false, false))
 }
 
 /// The mod list `sms host` reads by default.
@@ -1030,26 +1097,51 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             downloads,
             unpacks,
             speed_limit,
-        } => setup(
-            game,
-            store,
-            local,
-            documents,
-            key_stdin,
-            interactive,
-            (downloads, unpacks, speed_limit),
-        ),
+            keep_yours,
+            sync_yours,
+        } => {
+            let only_keep = game.is_none()
+                && store.is_none()
+                && local.is_none()
+                && documents.is_none()
+                && !key_stdin
+                && (downloads, unpacks, speed_limit) == (None, None, None);
+            if !keep_yours.is_empty() || !sync_yours.is_empty() {
+                let mut s = Settings::load()?;
+                s.keep(&sync_yours, &keep_yours);
+                s.save()?;
+                if only_keep {
+                    // Only the list: the rest of the setup stays as it is.
+                    if interactive {
+                        eprintln!("Your own copy kept (where it differs): {:?}", s.keep_yours);
+                    }
+                    return Ok(json!({"state": "ok", "keep_yours": s.keep_yours}));
+                }
+            }
+            setup(
+                game,
+                store,
+                local,
+                documents,
+                key_stdin,
+                interactive,
+                (downloads, unpacks, speed_limit),
+            )
+        }
         Command::Enable {
             code,
             yes,
+            files,
             peer_address,
         } => enable(code, peer_address, &ready(interactive)?, &|c| {
-            ask_cli(c, yes, json_mode)
+            ask_cli(c, yes, files, json_mode)
         }),
         Command::Gui => gui::run(),
-        Command::Check { code, peer_address } => {
-            check(code, peer_address, &ready(interactive)?, json_mode)
-        }
+        Command::Check {
+            code,
+            files,
+            peer_address,
+        } => check(code, peer_address, &ready(interactive)?, files, json_mode),
         Command::Disable => disable(&Settings::load()?),
         Command::Send {
             files,
