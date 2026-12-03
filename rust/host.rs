@@ -82,6 +82,7 @@ impl Host {
             root: game.clone(),
             local: PathBuf::new(),
             documents: PathBuf::new(),
+            keep_yours: vec![],
         };
         if folder.state() != deploy::State::Clean {
             return Err(Error::new(

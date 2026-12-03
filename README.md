@@ -10,8 +10,11 @@ turn it off afterwards to get their own game back.
    Skyrim folder (the one with `SkyrimSE.exe`).
 2. Double-click it: a window opens. Under **Setup**, check the folders and add your Nexus API key if you
    have one. Paste the pack code your host gave you and press **Check**.
-3. It lists what your game lacks (mods, game files from the host, your own mods it sets aside while the
-   pack is on). **Download and enable** gets it and turns the pack on, saying each step as it goes
+3. It lists what your game lacks (how many files and how big, per mod; game files from the host, saying
+   which of yours differ; your own mods it sets aside while the pack is on). A tree shows the same by kind
+   (mods, each with its files; game BSAs, plugins, Creation Club, the exe): untick a game file you already
+   have (one that differs from the host's) to keep yours and skip its download.
+   The download size follows. **Download and enable** gets it and turns the pack on, saying each step as it goes
    (downloads show their speed and time left; **Cancel** stops, keeping what finished).
 4. Start Skyrim from Steam (SKSE starts with it). If the host's game is another version than yours (a
    downgraded one, say), enable puts the host's game files in and disable puts yours back.
@@ -109,17 +112,24 @@ next to the list. Nothing arrives without your yes.
 
 - sms checks for a newer release every time it starts and asks before updating (`sms update` any time;
   `SMS_NO_UPDATE=1` turns the check off).
-- `sms check [code]` lists what is out of sync without downloading.
+- `sms check [code]` lists what is out of sync without downloading; `--files` (also on `sms enable`)
+  lists every path, and for game files the host's hash and yours. `--json` always includes them.
+- Game files that differ from the host's come from the host, and can be most of the game (another
+  Skyrim version, edition or language). The check says which. To keep your own, untick them in the tree,
+  or `sms setup --keep-yours "Data/Skyrim - Textures*.bsa"` (paths or `*` patterns; `--sync-yours all`
+  undoes it). Missing ones always come. Keeping your own exe or `.esm` files can break co-op; the
+  texture, mesh and sound BSAs only change how things look and sound. Steam's "Verify integrity of game
+  files" makes yours Steam's again.
 - `sms status` shows what is set up and enabled; `sms clean` frees space from old versions; `sms clean --downloads` also deletes the downloaded archives once they are unpacked.
 - `sms setup --speed-limit 5` keeps downloads under 5 MB a second (0 for no limit); `--downloads` and
   `--unpacks` set how many mods download and unpack at once. The window's Setup has the same three. All three can change while a download runs (the window's fields,
   or `sms setup ...` in another terminal): it follows within a second.
-- Everyone needs the same Skyrim version and edition (Anniversary content included or not). Game `.bsa`
-  files and Creation Club plugins (`cc*.esm`/`.esl`, `_ResourcePack.esl`, and `Skyrim.ccc`, which lists them) are the
-  exception: a friend missing
-  one, or with another version, gets the host's while the pack is on (`sms host` running), and their own back
-  on `sms disable`. Each player keeps their own language: the game's text is in every language
-  already, and the voice BSA (`Skyrim - Voices_en0.bsa`, `_de0`, …) stays the player's.
+- The licensed game files a friend is missing or has in another version come from the host while the pack
+  is on (`sms host` running), and their own come back on `sms disable`: `SkyrimSE.exe`, the `.esm` files,
+  the game's `.bsa` files and the Creation Club files (`cc*.esm`/`.esl`/`.bsa`, `_ResourcePack.esl`/`.bsa`, and
+  `Skyrim.ccc`, which lists them). Steam's and Bink's DLLs (`steam_api64.dll`, `bink2w64.dll`) never travel:
+  those must match. Each player keeps their own language: the game's text is in every language already, and
+  the voice BSA (`Skyrim - Voices_en0.bsa`, `_de0`, …) is never in the pack.
 - Respect mod permissions: share with friends only.
 
 ## Build
