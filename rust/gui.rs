@@ -9,9 +9,12 @@ use skyrim_mod_sync::{
     config::{self, Settings},
     deploy,
     reports::Offer,
-    size, steam, update, Result, CANCELLED,
+    rules, size, steam,
+    sync::{Check, GameFile},
+    update, Result, CANCELLED,
 };
 use std::{
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{atomic::Ordering, Arc, Mutex},
 };
@@ -20,8 +23,11 @@ use std::{
 #[derive(Default)]
 struct Shared {
     busy: Option<&'static str>,
-    /// The enable button's label once a check found something (or nothing) to get.
-    enable: Option<String>,
+    /// A check found something (or nothing) to get: the enable button shows.
+    enable: bool,
+    /// The last check, shown as a tree; `keep`: its game files the player unticked (keeps theirs).
+    check: Option<Check>,
+    keep: BTreeSet<String>,
     /// What the terminal would print for the step under way.
     log: Vec<String>,
     /// The download under way: its line and how far along.
@@ -51,8 +57,6 @@ struct App {
     code: String,
     /// Check lists every path (and game files' hashes).
     every: bool,
-    /// Take the host's art BSAs where yours differ (saved in the settings).
-    host_bsas: bool,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -150,7 +154,6 @@ impl App {
             saved_limits: (s.parallel().0, s.parallel().1, s.speed_limit.unwrap_or(0.0)),
             code,
             every: false,
-            host_bsas: s.host_bsas.unwrap_or(false),
             shared,
         }
     }
@@ -181,7 +184,7 @@ impl App {
             Some(self.unpacks),
             Some(self.speed_limit),
         );
-        let (shared, ctx, host_bsas) = (self.shared.clone(), ctx.clone(), self.host_bsas);
+        let (shared, ctx) = (self.shared.clone(), ctx.clone());
         std::thread::spawn(move || {
             let result = (|| -> Result<()> {
                 if !key.is_empty() {
@@ -196,11 +199,7 @@ impl App {
                     (None, None)
                 };
                 setup(game, store, local, documents, false, false, parallel)?;
-                let mut s = Settings::load()?;
-                if s.host_bsas.unwrap_or(false) != host_bsas {
-                    s.host_bsas = Some(host_bsas);
-                    s.save()?;
-                }
+                let s = Settings::load()?;
                 work(&s, &shared)?;
                 let mut sh = shared.lock().unwrap();
                 sh.status = status_text(&s);
@@ -224,23 +223,36 @@ impl App {
             let mut sh = shared.lock().unwrap();
             sh.log
                 .extend(check_text(&c, every).lines().map(str::to_owned));
-            sh.enable = Some(if c.needs_download() {
-                format!("Download about {} and enable", size(c.download_bytes))
-            } else {
-                "Enable".into()
-            });
+            sh.keep = c.yours.iter().map(|f| f.path.clone()).collect();
+            sh.check = Some(c);
+            sh.enable = true;
             Ok(())
         });
     }
 
     fn enable(&self, ctx: &egui::Context) {
         let code = self.code.trim().to_owned();
-        self.start(ctx, "Downloading and enabling...", move |s, shared| {
+        // The tree's choices: its game files with a choice, and the ones unticked.
+        let (shown, kept) = {
+            let sh = self.shared.lock().unwrap();
+            let shown: Vec<String> = sh
+                .check
+                .iter()
+                .flat_map(|c| c.game_files.iter().chain(&c.yours))
+                .map(|f| f.path.clone())
+                .collect();
+            (shown, sh.keep.iter().cloned().collect::<Vec<_>>())
+        };
+        self.start(ctx, "Downloading and enabling...", move |_, shared| {
+            let mut s = Settings::load()?;
+            s.keep(&shown, &kept);
+            s.save()?;
             // The person saw the list and pressed the button: that is the yes.
-            let done = enable(Some(code), None, s, &|_| Ok(true))?;
+            let done = enable(Some(code), None, &s, &|_| Ok(true))?;
             let mut sh = shared.lock().unwrap();
             sh.log.extend(result_text(done).lines().map(str::to_owned));
-            sh.enable = None;
+            sh.enable = false;
+            sh.check = None;
             Ok(())
         });
     }
@@ -286,7 +298,8 @@ impl App {
             let done = disable(s)?;
             let mut sh = shared.lock().unwrap();
             sh.log.extend(result_text(done).lines().map(str::to_owned));
-            sh.enable = None;
+            sh.enable = false;
+            sh.check = None;
             Ok(())
         });
     }
@@ -298,7 +311,12 @@ impl eframe::App for App {
             let sh = self.shared.lock().unwrap();
             (
                 sh.busy,
-                sh.enable.clone(),
+                sh.enable.then(|| match &sh.check {
+                    Some(c) if download(c, &sh.keep) > 0 => {
+                        format!("Download about {} and enable", size(download(c, &sh.keep)))
+                    }
+                    _ => "Enable".into(),
+                }),
                 sh.log.clone(),
                 sh.error.clone(),
                 sh.status.clone(),
@@ -394,7 +412,9 @@ impl eframe::App for App {
             });
             if self.code != before {
                 // Another pack: check it again before enabling.
-                self.shared.lock().unwrap().enable = None;
+                let mut sh = self.shared.lock().unwrap();
+                sh.enable = false;
+                sh.check = None;
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -408,14 +428,6 @@ impl eframe::App for App {
                 }
                 ui.checkbox(&mut self.every, "Every file")
                     .on_hover_text("Check lists each file, and for game files yours and the host's hash.");
-                if ui
-                    .checkbox(&mut self.host_bsas, "Host's BSAs")
-                    .on_hover_text("Download the host's texture, mesh and sound BSAs where yours differ. Off: yours stay, and Check lists the ones that differ.")
-                    .changed()
-                {
-                    // What to download changed: check again before enabling.
-                    self.shared.lock().unwrap().enable = None;
-                }
                 if let Some(label) = &enable_label {
                     if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
                         self.enable(ctx);
@@ -452,6 +464,19 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.label(&status);
             ui.separator();
+            if busy.is_none() {
+                let mut sh = self.shared.lock().unwrap();
+                let sh = &mut *sh;
+                if let Some(c) = &sh.check {
+                    if c.needs_download() || !c.yours.is_empty() {
+                        egui::ScrollArea::vertical()
+                            .id_salt("tree")
+                            .max_height(220.0)
+                            .show(ui, |ui| tree(ui, c, &mut sh.keep));
+                        ui.separator();
+                    }
+                }
+            }
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
@@ -467,5 +492,126 @@ impl eframe::App for App {
                     }
                 });
         });
+    }
+}
+
+/// What enable would download with the tree's choices: the check's figure, less the game files
+/// unticked, plus the player's own that were kept and are ticked now.
+fn download(c: &Check, keep: &BTreeSet<String>) -> u64 {
+    let less: u64 = c
+        .game_files
+        .iter()
+        .filter(|f| keep.contains(&f.path))
+        .map(|f| f.bytes)
+        .sum();
+    let more: u64 = c
+        .yours
+        .iter()
+        .filter(|f| !keep.contains(&f.path))
+        .map(|f| f.bytes)
+        .sum();
+    c.download_bytes.saturating_sub(less) + more
+}
+
+/// What a check found, as a tree: the mods (needed), then the game files by kind. A game file the
+/// player has their own copy of can be unticked: theirs stays and nothing downloads for it.
+fn tree(ui: &mut egui::Ui, c: &Check, keep: &mut BTreeSet<String>) {
+    ui.strong("What to sync (untick game files to keep your own copy)");
+    if !c.mods.is_empty() {
+        let files: usize = c.mods.iter().map(|m| m.files).sum();
+        let bytes: u64 = c.mods.iter().map(|m| m.bytes).sum();
+        egui::CollapsingHeader::new(format!("Mods: {files} files, {}", size(bytes)))
+            .id_salt("mods")
+            .show(ui, |ui| {
+                for m in &c.mods {
+                    let from = match m.from {
+                        "nexus" => "Nexus",
+                        "download" => "download",
+                        _ => "host",
+                    };
+                    egui::CollapsingHeader::new(format!(
+                        "{}: {} files, {}, from {from}",
+                        m.name,
+                        m.files,
+                        size(m.bytes)
+                    ))
+                    .id_salt(("mod", &m.name))
+                    .show(ui, |ui| {
+                        for p in &m.paths {
+                            ui.monospace(p);
+                        }
+                    });
+                }
+            })
+            .header_response
+            .on_hover_text("The pack's mods: needed for it to load.");
+    }
+    let mut groups: BTreeMap<&str, Vec<&GameFile>> = BTreeMap::new();
+    for f in c.game_files.iter().chain(&c.yours) {
+        groups
+            .entry(rules::game_group(&f.path))
+            .or_default()
+            .push(f);
+    }
+    for (name, files) in groups {
+        let choosable: Vec<&GameFile> = files
+            .iter()
+            .copied()
+            .filter(|f| f.state != "missing")
+            .collect();
+        let ticked = files.iter().filter(|f| !keep.contains(&f.path)).count();
+        let bytes: u64 = files
+            .iter()
+            .filter(|f| !keep.contains(&f.path))
+            .map(|f| f.bytes)
+            .sum();
+        let id = ui.make_persistent_id(("game", name));
+        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+            .show_header(ui, |ui| {
+                if !choosable.is_empty() {
+                    let mut all = ticked == files.len();
+                    let partly = ticked > 0 && ticked < files.len();
+                    if ui
+                        .add(egui::Checkbox::without_text(&mut all).indeterminate(partly))
+                        .changed()
+                    {
+                        for f in &choosable {
+                            if all {
+                                keep.remove(&f.path);
+                            } else {
+                                keep.insert(f.path.clone());
+                            }
+                        }
+                    }
+                }
+                ui.label(format!(
+                    "{name}: {ticked} of {} files, {}",
+                    files.len(),
+                    size(bytes)
+                ));
+            })
+            .body(|ui| {
+                for f in files {
+                    let line = format!("{}  {}", f.path, size(f.bytes));
+                    if f.state == "missing" {
+                        ui.add_enabled(false, egui::Checkbox::new(&mut true, line))
+                            .on_disabled_hover_text("Your game lacks it: needed.");
+                        continue;
+                    }
+                    let mut on = !keep.contains(&f.path);
+                    let hover = format!(
+                        "Yours differs from the host's. Unticked: yours stays, nothing downloads.\nhost's {}\nyours  {}",
+                        f.host_hash,
+                        f.your_hash.as_deref().unwrap_or("?")
+                    );
+                    if ui.checkbox(&mut on, line).on_hover_text(hover).changed() {
+                        if on {
+                            keep.remove(&f.path);
+                        } else {
+                            keep.insert(f.path.clone());
+                        }
+                    }
+                }
+            });
     }
 }

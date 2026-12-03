@@ -38,8 +38,9 @@ pub struct Game {
     pub local: PathBuf,
     /// Documents/My Games/Skyrim Special Edition.
     pub documents: PathBuf,
-    /// Take the host's art BSAs where the player's own differ (`rules::yours_will_do`).
-    pub host_bsas: bool,
+    /// Game files the player keeps their own copy of where it differs from the host's: patterns
+    /// (`rules::matches`).
+    pub keep_yours: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,7 +131,7 @@ pub struct Plan {
     pub changed: Vec<String>,
     /// Those paths' contents in the game: folded path -> BLAKE3.
     pub theirs: HashMap<String, String>,
-    /// The player's own art BSAs that differ from the host's and stay (not `Game::host_bsas`).
+    /// The player's own game files that differ from the host's and stay (`Game::keep_yours`).
     pub yours: Vec<String>,
     /// Config files the player changed where the pack changed too: theirs stays, the pack's goes beside
     /// it as `<name>.sms-new`.
@@ -188,6 +189,10 @@ pub enum Step {
 }
 
 impl Game {
+    /// The player keeps their own copy of this game file (`keep_yours`).
+    pub fn keeps(&self, path: &str) -> bool {
+        self.keep_yours.iter().any(|p| rules::matches(p, path))
+    }
     fn dir(&self) -> PathBuf {
         self.root.join(DIR)
     }
@@ -309,7 +314,7 @@ pub fn plan(
             Some(true) => continue,
             Some(false) => {
                 plan.theirs.insert(key.clone(), disk[key.as_str()].clone());
-                if !game.host_bsas && rules::yours_will_do(&e.path) {
+                if e.from == From::Base && game.keeps(&e.path) {
                     plan.yours.push(e.path.clone());
                     continue;
                 }

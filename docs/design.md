@@ -55,8 +55,9 @@ players: sms (no command; setup on the first run) → pack code (gist id or link
          → fetch pack → list what is out of sync, ask → sync, enable → Play in Steam → sms disable
          (`sms check` lists only; `--yes` skips the question; the host's own sync never asks)
 the list: files and bytes in all, per mod (count, size, where from, every path), game files from the
-  host (missing / different, the host's hash and the player's), the player's own art BSAs kept though they
-  differ; `--files` / Every file prints each path
+  host (missing / different, the host's hash and the player's), the player's own game files kept though they
+  differ; `--files` / Every file prints each path. The window draws it as a tree (mods, game files by
+  rules::game_group) where a differing game file can be unticked: enable saves those to keep_yours
 ```
 
 ## 1. The mod list (`list.rs`)
@@ -157,9 +158,8 @@ friend: Send reports / sms send → the list's patterns, last week, newest 10 �
 
 ```
 plan → what the game and store lack; base BSAs / cc plugins missing or different → from the host (placed over the
-       player's, restored on disable), except the art BSAs (rules::yours_will_do: Skyrim - Textures*/Meshes*/
-       Sounds) that differ: the player's stay (journaled Same) unless settings host_bsas (Setup --host-bsas,
-       the window's Host's BSAs); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
+       player's, restored on disable), except the ones that differ and settings keep_yours names (paths or `*`
+       patterns): the player's stay (journaled Same, check "yours"); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
        and stays the player's (their language; every other game BSA holds all languages)
 archives 3 at a time: Nexus link (key) or URL → hash checked → wanted members into the store
 any failure / no key → those files from the host
@@ -210,16 +210,18 @@ Measured on v0.5 (this machine, 22 GB clean game, page cache smaller than the da
 (v0.4.1: 21 s); memory-mapped hashing was slower (25-32 s) and was dropped. Binary 9.5 MB (v0.4.1: 26 MB), same
 speed (size-optimized build, hashing/unpacking/crypto at full optimization).
 
-### The player's own art BSAs (2026-12-03)
+### The player chooses which differing game files sync (2026-12-03)
 
 Several friends were asked for ~12 GB, about all of `Skyrim - *.bsa`, and the cause is not proven (a
-v0.10 → v0.11 kept/ sweep, or BSAs that differ from the host's byte for byte). Either way, demanding an exact
-match there was too strict. Co-op needs the same exe, .esm files, Interface and Shaders (they follow the game
-build), and the same Creation Club content; the textures, meshes and sounds BSAs (11.35 GB of a 1.6 game) only
-look and sound different. So a player's own differing art BSA stays (listed by the check as "yours", with both
-hashes under `--files`); `host_bsas` in the settings takes the host's instead. A missing one always comes.
-Turning it on while the pack is on updates in place (the player's go to the backup); turning it off keeps the
-host's until disable.
+v0.10 → v0.11 kept/ sweep, or BSAs that differ from the host's byte for byte). Everything that differs still
+syncs by default (the safe choice: same game everywhere), but the player decides: the check's tree in the
+window has a checkbox per differing game file and per kind, and `sms setup --keep-yours` / `--sync-yours`
+does the same from the command line. Kept files are journaled Same, so enable and disable leave them alone.
+Missing game files and mods have no checkbox: the pack does not load without them. The textures, meshes and
+sounds BSAs (11.35 GB of a 1.6 game) only look and sound different; the exe, .esm files, Interface and
+Shaders follow the game build, so keeping those is the player's risk. Ticking a kept file again while the
+pack is on updates in place (theirs go to the backup); unticking one the host's copy is already on keeps
+the host's until disable.
 
 ## Later
 

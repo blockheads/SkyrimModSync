@@ -68,10 +68,13 @@ enum Command {
         /// The most to download, in MB a second (megabytes; 0 for no limit).
         #[arg(long, value_name = "MB_PER_SECOND")]
         speed_limit: Option<f64>,
-        /// Download the host's texture, mesh and sound BSAs where yours differ (true), or keep
-        /// yours (false, the default). Missing ones always come from the host.
-        #[arg(long, value_name = "true|false", action = clap::ArgAction::Set)]
-        host_bsas: Option<bool>,
+        /// Keep your own copy of these game files where it differs from the host's, downloading
+        /// nothing for them: paths or patterns ("Data/Skyrim - Textures*.bsa"). Missing ones still come.
+        #[arg(long, value_name = "PATH")]
+        keep_yours: Vec<String>,
+        /// Sync these again (paths or patterns as given to --keep-yours; "all" for every one).
+        #[arg(long, value_name = "PATH")]
+        sync_yours: Vec<String>,
     },
     /// Sync a pack and put it in the game; then start Skyrim from Steam. Without a code: the last one.
     /// Lists what is out of sync and asks before downloading.
@@ -224,7 +227,7 @@ fn game(s: &Settings) -> Result<Game> {
         root: config::require(&s.game, "game folder")?,
         local: config::require(&s.local, "settings folder")?,
         documents: config::require(&s.documents, "documents folder")?,
-        host_bsas: s.host_bsas.unwrap_or(false),
+        keep_yours: s.keep_yours.clone(),
     })
 }
 fn store(s: &Settings) -> Result<Store> {
@@ -530,7 +533,7 @@ fn describe(c: &sync::Check, every: bool) -> String {
             .fold((0, 0), |(n, b), f| (n + 1, b + f.bytes));
         if n > 0 {
             out.push_str(&format!(
-                "  {n} of your game files ({}) differ from the host's: another Skyrim version, edition or language? Steam's \"Verify integrity of game files\" puts yours back to Steam's.\n",
+                "  {n} of your game files ({}) differ from the host's: another Skyrim version, edition or language? Steam's \"Verify integrity of game files\" puts yours back to Steam's. To keep yours: untick them in the window, or `sms setup --keep-yours <path>` (patterns: \"Data/Skyrim - Textures*.bsa\").\n",
                 size(bytes)
             ));
         }
@@ -538,7 +541,7 @@ fn describe(c: &sync::Check, every: bool) -> String {
     if !c.yours.is_empty() {
         let bytes: u64 = c.yours.iter().map(|f| f.bytes).sum();
         out.push_str(&format!(
-            "\nYour game BSAs that differ from the host's, kept as yours ({} files, {}; nothing to download):\n",
+            "\nYour own game files kept though they differ from the host's ({} files, {}; nothing to download):\n",
             c.yours.len(),
             size(bytes)
         ));
@@ -553,7 +556,7 @@ fn describe(c: &sync::Check, every: bool) -> String {
             }
         }
         out.push_str(
-            "  They hold textures, models and sounds: co-op works with yours. To take the host's: `sms setup --host-bsas true` (the window: Host's BSAs).\n",
+            "  To take the host's: `sms setup --sync-yours all` (the window: tick them).\n",
         );
     }
     if c.needs_download() && !every {
@@ -1093,7 +1096,8 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
             downloads,
             unpacks,
             speed_limit,
-            host_bsas,
+            keep_yours,
+            sync_yours,
         } => {
             let done = setup(
                 game,
@@ -1104,9 +1108,9 @@ fn run(command: Option<Command>, json_mode: bool) -> Result<Value> {
                 interactive,
                 (downloads, unpacks, speed_limit),
             )?;
-            if host_bsas.is_some() {
+            if !keep_yours.is_empty() || !sync_yours.is_empty() {
                 let mut s = Settings::load()?;
-                s.host_bsas = host_bsas;
+                s.keep(&sync_yours, &keep_yours);
                 s.save()?;
             }
             Ok(done)

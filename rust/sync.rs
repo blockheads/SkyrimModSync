@@ -93,7 +93,7 @@ fn comparing() {
 }
 
 /// One mod's files the store still needs.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ModChange {
     pub name: String,
     pub files: usize,
@@ -105,7 +105,7 @@ pub struct ModChange {
 }
 
 /// A licensed game file the host sends.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct GameFile {
     pub path: String,
     pub bytes: u64,
@@ -118,13 +118,13 @@ pub struct GameFile {
 }
 
 /// What a player's game and store lack for a pack: shown before anything downloads.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Check {
     pub pack: String,
     pub mods: Vec<ModChange>,
     pub game_files: Vec<GameFile>,
-    /// The player's own art BSAs that differ from the host's and stay, downloading nothing
-    /// (`sms setup --host-bsas true` takes the host's).
+    /// The player's own game files that differ from the host's and stay, downloading nothing
+    /// (`Game::keep_yours`).
     pub yours: Vec<GameFile>,
     /// Every file to sync (mods and game files) and their size.
     pub files: usize,
