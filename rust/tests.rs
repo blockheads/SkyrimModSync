@@ -1545,6 +1545,70 @@ fn an_update_over_a_v0_10_journal_never_takes_the_players_game_files() {
     assert_eq!(r.vanilla(), before);
 }
 
+/// A pack whose Skyrim.esm is the host's other version (a base file the store has).
+fn with_host_esm(r: &Rig, files: &[(&str, &[u8])], esm: &[u8]) -> Pack {
+    let mut all = files.to_vec();
+    all.push(("Data/Skyrim.esm", esm));
+    let mut pack = r.pack(&all);
+    for e in &mut pack.files {
+        if e.path == "Data/Skyrim.esm" {
+            e.from = From::Base;
+        }
+    }
+    pack
+}
+
+#[test]
+fn an_update_over_a_v0_10_journal_that_replaces_a_game_file_backs_up_the_players() {
+    let r = rig();
+    let before = r.vanilla();
+    r.enable(&with_base(&r, &[("Data/Mod.esp", b"esp")]));
+    as_v0_10(&r);
+    let (plan, _) = r.enable(&with_host_esm(&r, &[("Data/Mod.esp", b"esp")], b"esm 2"));
+    assert!(plan.update.is_some());
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm 2");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm", "the player's own back");
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn a_v0_10_players_own_mod_file_the_next_version_drops_stays_theirs() {
+    let r = rig();
+    write(&r.game.root, "Data/Shared.esp", b"shared");
+    let before = r.vanilla();
+    r.enable(&with_base(
+        &r,
+        &[("Data/Mod.esp", b"esp"), ("Data/Shared.esp", b"shared")],
+    ));
+    as_v0_10(&r);
+    let (plan, _) = r.enable(&with_base(&r, &[("Data/Mod.esp", b"esp 2")]));
+    assert!(plan.update.is_some());
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.read("Data/Shared.esp"), b"shared", "not swept into kept/");
+    assert_eq!(r.vanilla(), before);
+}
+
+#[test]
+fn a_kept_game_file_in_another_version_is_the_original_the_hosts_goes_over() {
+    let r = rig();
+    let before = r.vanilla();
+    let pack = with_host_esm(&r, &[("Data/Mod.esp", b"esp")], b"esm 2");
+    let key = blake3::hash(b"Big").to_hex().to_string();
+    let kept = r.game.root.join(".skyrim-mod-sync/kept").join(&key[..16]);
+    fs::create_dir_all(kept.join("files/Data")).unwrap();
+    fs::rename(
+        r.game.root.join("Data/Skyrim.esm"),
+        kept.join("files/Data/Skyrim.esm"),
+    )
+    .unwrap();
+    fs::write(kept.join("kept.json"), br#"{"pack":"Big"}"#).unwrap();
+    r.enable(&pack);
+    assert_eq!(r.read("Data/Skyrim.esm"), b"esm 2");
+    deploy::unload(&r.game).unwrap();
+    assert_eq!(r.vanilla(), before, "the player's own Skyrim.esm is back");
+}
+
 #[test]
 fn game_files_an_earlier_disable_kept_come_back_instead_of_downloading() {
     let r = rig();

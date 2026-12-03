@@ -1,8 +1,8 @@
 //! The players' window: the same steps as the terminal (setup, pack code, check, enable, disable), each
 //! run on a worker thread, showing the same lines the terminal prints. Hosts use the command line.
 use crate::{
-    check_pack, check_text, disable, enable, game, offer_text, report_offer, result_text,
-    send_offer, setup,
+    check_pack, describe, disable, enable, game, offer_text, report_offer, result_text, send_offer,
+    setup,
 };
 use eframe::egui;
 use skyrim_mod_sync::{
@@ -55,8 +55,6 @@ struct App {
     /// The three as last saved: a change is saved at once, and a running download follows it.
     saved_limits: (usize, usize, f64),
     code: String,
-    /// Check lists every path (and game files' hashes).
-    every: bool,
     shared: Arc<Mutex<Shared>>,
 }
 
@@ -153,7 +151,6 @@ impl App {
             speed_limit: s.speed_limit.unwrap_or(0.0),
             saved_limits: (s.parallel().0, s.parallel().1, s.speed_limit.unwrap_or(0.0)),
             code,
-            every: false,
             shared,
         }
     }
@@ -217,12 +214,12 @@ impl App {
     }
 
     fn check(&self, ctx: &egui::Context) {
-        let (code, every) = (self.code.trim().to_owned(), self.every);
+        let code = self.code.trim().to_owned();
         self.start(ctx, "Checking...", move |s, shared| {
             let c = check_pack(Some(code), None, s)?;
             let mut sh = shared.lock().unwrap();
             sh.log
-                .extend(check_text(&c, every).lines().map(str::to_owned));
+                .extend(describe(&c, false).lines().map(str::to_owned));
             sh.keep = c.yours.iter().map(|f| f.path.clone()).collect();
             sh.check = Some(c);
             sh.enable = true;
@@ -426,8 +423,6 @@ impl eframe::App for App {
                 {
                     self.check(ctx);
                 }
-                ui.checkbox(&mut self.every, "Every file")
-                    .on_hover_text("Check lists each file, and for game files yours and the host's hash.");
                 if let Some(label) = &enable_label {
                     if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
                         self.enable(ctx);
@@ -537,9 +532,16 @@ fn tree(ui: &mut egui::Ui, c: &Check, keep: &mut BTreeSet<String>) {
                     ))
                     .id_salt(("mod", &m.name))
                     .show(ui, |ui| {
-                        for p in &m.paths {
-                            ui.monospace(p);
-                        }
+                        // Only the rows in view: a mod can have tens of thousands of files.
+                        let row = ui.text_style_height(&egui::TextStyle::Monospace);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("paths", &m.name))
+                            .max_height(160.0)
+                            .show_rows(ui, row, m.paths.len(), |ui, rows| {
+                                for p in &m.paths[rows] {
+                                    ui.monospace(p);
+                                }
+                            });
                     });
                 }
             })

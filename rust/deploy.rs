@@ -79,9 +79,9 @@ pub enum Op {
 pub struct Journal {
     pub pack: String,
     pub ops: Vec<Op>,
-    /// Read from v0.10's bare list: it names no `Same` file, so a pack file it does not name may be
-    /// the friend's own.
-    #[serde(skip)]
+    /// Started from v0.10's bare list: it names no `Same` file, so a file in Data/ it does not name
+    /// may be the friend's own. Kept through updates, until the pack comes out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub legacy: bool,
 }
 
@@ -89,6 +89,8 @@ pub struct Journal {
 struct JournalRef<'a> {
     pack: &'a str,
     ops: &'a [Op],
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    legacy: bool,
 }
 
 /// journal.json before v0.11: the bare list of ops (the pack's name only in `loaded`).
@@ -149,6 +151,8 @@ pub struct Update {
     /// The old journal with the update's new ops after it, journaled while the steps run: undone
     /// backwards, it undoes the old load and any part of the update.
     combined: Vec<Op>,
+    /// The journal started from v0.10's (`Journal::legacy`).
+    legacy: bool,
 }
 
 /// One change an update makes to the game folder.
@@ -355,6 +359,9 @@ pub fn plan(
         kept.configs.iter().map(|(p, h)| (fold(p), h)).collect();
     let pending: HashSet<String> = kept.pending.iter().map(|p| fold(p)).collect();
     let (mut restore, mut beside, mut keep) = (HashMap::new(), vec![], vec![]);
+    // Licensed files kept/ holds in another version than the pack's: back in, then to the backup
+    // under the pack's (the friend's original, restored on unload).
+    let mut originals: HashSet<String> = HashSet::new();
     if kept_dir.is_dir() {
         plan.kept = Some(kept_dir.clone());
     }
@@ -387,6 +394,10 @@ pub fn plan(
                 }
                 restore.insert(key, file);
             }
+            Some(_) if rules::protected(&key) && !index.contains_key(&key) => {
+                originals.insert(key);
+                keep.push((rel, file));
+            }
             // The pack's own version wins (or a root file it no longer has).
             _ => {}
         }
@@ -403,7 +414,7 @@ pub fn plan(
         let (real, made) = resolve(&path, &index, &mut dirs);
         plan.ops
             .extend(made.into_iter().map(|path| Op::Dir { path }));
-        let original = index.contains_key(&key);
+        let original = index.contains_key(&key) || originals.contains(&key);
         let hash = wanted
             .get(&key)
             .map(|e| e.hash.clone())
@@ -661,7 +672,12 @@ fn update(
                 *original
             }
             // The friend's own file, the pack's before: the pack changed it, so it goes to the backup.
-            _ if sames.contains(&key) => {
+            // So does a licensed file, and under a v0.10 journal (no Same ops) any Data/ file but a config.
+            _ if sames.contains(&key)
+                || here.is_some()
+                    && (rules::protected(&key)
+                        || before.legacy && key.starts_with("data/") && !config) =>
+            {
                 backup = here.is_some();
                 backup
             }
@@ -874,6 +890,7 @@ fn update(
     plan.update = Some(Update {
         steps: out,
         combined,
+        legacy: before.legacy,
     });
     Ok(())
 }
@@ -1028,6 +1045,7 @@ pub fn load(game: &Game, plan: &Plan, name: &str) -> Result<Value> {
     let journal = JournalRef {
         pack: name,
         ops: &plan.ops,
+        legacy: false,
     };
     files::write_json(&game.dir().join("journal.json"), &journal)?;
     let (mut placed, mut aside) = (0, 0);
@@ -1101,6 +1119,7 @@ fn apply(game: &Game, plan: &Plan, up: &Update, name: &str) -> Result<Value> {
     let combined = JournalRef {
         pack: name,
         ops: &up.combined,
+        legacy: up.legacy,
     };
     files::write_json(&journal, &combined)?;
     fs::remove_file(game.dir().join("loaded"))?;
@@ -1136,6 +1155,7 @@ fn apply(game: &Game, plan: &Plan, up: &Update, name: &str) -> Result<Value> {
     let done = JournalRef {
         pack: name,
         ops: &plan.ops,
+        legacy: up.legacy,
     };
     files::write_json(&journal, &done)?;
     files::write_atomic(&game.dir().join("loaded"), name.as_bytes())?;

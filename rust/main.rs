@@ -560,7 +560,7 @@ fn describe(c: &sync::Check, every: bool) -> String {
         );
     }
     if c.needs_download() && !every {
-        out.push_str("\nEvery file: `sms check --files` (the window: Every file).\n");
+        out.push_str("\nEvery file: `sms check --files` (the window: open a mod in the list).\n");
     }
     if !c.set_aside.is_empty() {
         let plugins: Vec<&str> = c

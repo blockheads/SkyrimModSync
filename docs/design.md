@@ -56,8 +56,9 @@ players: sms (no command; setup on the first run) → pack code (gist id or link
          (`sms check` lists only; `--yes` skips the question; the host's own sync never asks)
 the list: files and bytes in all, per mod (count, size, where from, every path), game files from the
   host (missing / different, the host's hash and the player's), the player's own game files kept though they
-  differ; `--files` / Every file prints each path. The window draws it as a tree (mods, game files by
-  rules::game_group) where a differing game file can be unticked: enable saves those to keep_yours
+  differ; `--files` prints each path. The window draws it as a tree instead (mods with their paths, only
+  the rows in view drawn; game files by rules::game_group) where a differing game file can be unticked:
+  enable saves those to keep_yours. Its log has no per-path lines, so a 175,000-file pack stays light
 ```
 
 ## 1. The mod list (`list.rs`)
@@ -157,9 +158,10 @@ friend: Send reports / sms send → the list's patterns, last week, newest 10 �
 ## 4. Sync (`sync.rs`)
 
 ```
-plan → what the game and store lack; base BSAs / cc plugins missing or different → from the host (placed over the
+plan → what the game and store lack; licensed files rules::host_sends (SkyrimSE.exe, the .esm files, the game
+       BSAs, cc*.esm/esl/bsa, _ResourcePack.esl/bsa, Skyrim.ccc) missing or different → from the host (placed over the
        player's, restored on disable), except the ones that differ and settings keep_yours names (paths or `*`
-       patterns): the player's stay (journaled Same, check "yours"); other base files that differ → refuse (version/edition); the voice BSA is never in the pack
+       patterns): the player's stay (journaled Same, check "yours"); steam_api64.dll / bink2w64.dll that differ → refuse (version/edition); the voice BSA is never in the pack
        and stays the player's (their language; every other game BSA holds all languages)
 archives 3 at a time: Nexus link (key) or URL → hash checked → wanted members into the store
 any failure / no key → those files from the host
@@ -193,10 +195,13 @@ game-made: at first enable every Data/ file the pack doesn't name is the friend'
   disable moves them, and changed configs, to kept/ (a set-aside path only once its own file is in
   the backup, so a cut-short enable keeps nothing of the friend's); empty folders they leave go
 journals from v0.10 (a bare op list) name no Same file: unload sweeps nothing from Data/ for them, and
-  an update makes the pack paths they don't name Same. Licensed files (rules::protected) are never the
+  an update makes the pack paths they don't name Same, and backs up (original) a Data/ file it replaces
+  that they don't name (configs: the three-way rule). The journal keeps `legacy` through updates until the
+  pack comes out, so a file of the player's the new version drops is never swept either. Licensed files (rules::protected) are never the
   game's: never swept, never adopted (v0.11.0-0.11.3 swept a v0.10 friend's own BSAs and .esm files
   into kept/, and the next enable asked the host for ~12 GB of them, 2026-12-02); a pack file kept/ holds
-  with the pack's hash comes back (Keep, journaled Same) instead of downloading
+  with the pack's hash comes back (Keep, journaled Same) instead of downloading; one in another version
+  comes back too (Keep) and is then the original the pack's goes over (Place original: restored on disable)
 enable of the same pack: kept game files → Keep; kept configs → the rule above with P from kept.json;
   a kept file the pack now ships: config → conflict, other → the pack's; kept/ removed once loaded
 update in place (enable, same pack name, loaded): plan = only differences, steps
